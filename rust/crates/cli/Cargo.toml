@@ -15,5 +15,4 @@ multicall-scripter = { path = "../builder" }
 alloy-primitives = { workspace = true }
 alloy-json-abi = { workspace = true }
 alloy-dyn-abi = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }

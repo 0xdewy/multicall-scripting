@@ -52,7 +52,7 @@ async function compareFanout(fanout) {
     const data = encodeFunctionData({abi: shortcutAbi, functionName: "executeShortcut", args: [zero, zero, commands, state]});
     const route = {tx: {from: account.address, to: account.address, data, value: amount.toString()}};
     const inspected = inspectEnsoDelegateRoute(route, {caller: account.address, routingStrategy: "delegate", chainId: 1});
-    const {batch, value, routeHash} = buildEnsoDelegateBatch(route, {
+    const {batch, value, routeHash, batchHash} = buildEnsoDelegateBatch(route, {
         caller: account.address, routingStrategy: "delegate", chainId: 1,
         policy: {
             maxEthSpend: amount, allowedTargets: inspected.targets, expectedReceiver: receiver,
@@ -77,9 +77,10 @@ async function compareFanout(fanout) {
     })});
     assert.equal(scripterReceipt.status, "success");
     const scripterReceived = await client.readContract({address: weth, abi: erc20, functionName: "balanceOf", args: [receiver]}) - scripterBefore;
-    assertEnsoSimulation({routeHash, chainId: 1, forkBlock: Number(info.forkConfig.forkBlockNumber),
-        enso: {routeHash, inputDelta: amount, outputDelta: ensoReceived},
-        scripter: {routeHash, inputDelta: amount, outputDelta: scripterReceived},
+    const forkBlock = Number(info.forkConfig.forkBlockNumber);
+    assertEnsoSimulation({routeHash, batchHash, chainId: 1, forkBlock,
+        enso: {routeHash, forkBlock, inputDelta: amount, outputDelta: ensoReceived},
+        scripter: {routeHash, batchHash, forkBlock, inputDelta: amount, outputDelta: scripterReceived},
         minOutput: amount, maxInput: amount,
     });
     const delta = scripterReceipt.gasUsed - ensoReceipt.gasUsed;

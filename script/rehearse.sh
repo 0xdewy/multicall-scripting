@@ -31,7 +31,7 @@ anvil --fork-url "$FORK_UPSTREAM" --fork-block-number "$FORK_BLOCK" \
   --timeout 15000 --retries 2 \
   --chain-id 31337 --host 127.0.0.1 --port "$FORK_PORT" --silent >"$FORK_LOG" 2>&1 &
 FORK_PID=$!
-trap 'kill "$FORK_PID" 2>/dev/null || true; wait "$FORK_PID" 2>/dev/null || true' EXIT
+trap 'kill "$FORK_PID" 2>/dev/null || true; wait "$FORK_PID" 2>/dev/null || true; rm -f "$FORK_LOG"' EXIT
 FORK_READY=false
 for ((attempt=0; attempt<60; attempt++)); do
   if ! kill -0 "$FORK_PID" 2>/dev/null; then
@@ -55,14 +55,20 @@ DEPLOY_7702=true script/deploy.sh "$FORK_LOCAL" --rpc-timeout 30 --sender "$FORK
 DEPLOY_7702=true script/deploy.sh "$FORK_LOCAL" --rpc-timeout 30 --sender "$FORK_SENDER" --unlocked --broadcast
 echo '[2/5] Running protocol and EIP-7702 rehearsal'
 bun js/test/mainnet.js "$FORK_LOCAL"
-echo '[3/5] Comparing Enso Weiroll and Scripter on the same command plan'
-bun js/test/enso-differential.js "$FORK_LOCAL"
-if [[ "${SKIP_ENSO_LIVE:-}" == 1 ]]; then
-  echo '[4/5] SKIP Enso live route (SKIP_ENSO_LIVE=1)'
+if [[ "${SKIP_ENSO:-}" == 1 ]]; then
+  echo '[3/5] SKIP Enso differential check (SKIP_ENSO=1)'
+elif [[ "$(cast code 0x0Aeb78D3f961b0394E4A3B94537b543e9E57Bab1 --rpc-url "$FORK_LOCAL")" == "0x" ]]; then
+  echo '[3/5] SKIP Enso differential check (Enso delegate not deployed at fork block)'
+else
+  echo '[3/5] Comparing Enso Weiroll and Scripter on the same command plan'
+  bun js/test/enso-differential.js "$FORK_LOCAL"
+fi
+if [[ "${SKIP_ENSO:-}" == 1 || "${SKIP_ENSO_LIVE:-}" == 1 ]]; then
+  echo '[4/5] SKIP Enso live route (skipped by env)'
 elif [[ -n "${ENSO_API_KEY:-}" ]]; then
   echo '[4/5] Translating live Enso routes and comparing executors'
   bun js/test/enso-mainnet.js "$FORK_LOCAL"
-elif [[ -f .env ]]; then
+elif [[ -f .env ]] && grep -qE '^(export[[:space:]]+)?ENSO_API_KEY=[^[:space:]"'"'"']|^(export[[:space:]]+)?ENSO_API_KEY=["'"'"'][^"'"'"']+["'"'"']' .env; then
   echo '[4/5] Translating live Enso routes and comparing executors (credentials from .env)'
   bun --env-file=.env js/test/enso-mainnet.js "$FORK_LOCAL"
 else

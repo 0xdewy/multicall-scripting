@@ -9,13 +9,19 @@
 // Do not hand-edit `js/offset-schema.json` — edit `schema/offset-schema.json` and re-sync.
 // `js/test/schemaSync.test.js` fails if the two ever diverge.
 
-import { copyFileSync } from "fs";
+import { copyFileSync, readFileSync, writeFileSync } from "fs";
 import { fileURLToPath } from "url";
 import { dirname, join } from "path";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const canonical = join(here, "..", "..", "schema", "offset-schema.json");
-const mirror = join(here, "..", "offset-schema.json");
+const mirrorJson = join(here, "..", "offset-schema.json");
+const mirrorJs = join(here, "..", "offset-schema.js");
 
-copyFileSync(canonical, mirror);
-process.stdout.write(`synced ${canonical} -> ${mirror}\n`);
+copyFileSync(canonical, mirrorJson);
+const raw = readFileSync(canonical, "utf8").trimEnd();
+writeFileSync(
+    mirrorJs,
+    `// Generated from schema/offset-schema.json — run \`bun run sync:schema\`.\nexport default ${raw};\n`,
+);
+process.stdout.write(`synced ${canonical} -> ${mirrorJson}, ${mirrorJs}\n`);

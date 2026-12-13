@@ -54,7 +54,11 @@ fn run(calls_json: &str) -> Result<(), String> {
         }
         let function = &functions[0];
 
-        let json_args = call["args"].as_array().cloned().unwrap_or_default();
+        let json_args = match call.get("args") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(items)) => items.clone(),
+            Some(_) => return Err(format!("args for {function_name} must be an array")),
+        };
         if json_args.len() != function.inputs.len() {
             return Err(format!(
                 "Argument count mismatch for {function_name}: {} vs {}",
@@ -90,14 +94,9 @@ fn build_args(function: &Function, json_args: &[Value]) -> Result<Vec<Arg>, Stri
         // A partial-return reference: { callIndex, offset, size }
         if let Some(obj) = raw.as_object() {
             if obj.contains_key("callIndex") {
-                let call_index = obj["callIndex"]
-                    .as_u64()
-                    .ok_or("ref.callIndex must be a number")?
-                    as usize;
-                let offset = obj["offset"]
-                    .as_u64()
-                    .ok_or("ref.offset must be a number")?;
-                let size = obj["size"].as_u64().ok_or("ref.size must be a number")?;
+                let call_index = parse_ref_u64(obj.get("callIndex"), "ref.callIndex")? as usize;
+                let offset = parse_ref_u64(obj.get("offset"), "ref.offset")?;
+                let size = parse_ref_u64(obj.get("size"), "ref.size")?;
                 out.push(Arg::Ref(ReturnRef::raw(call_index, offset, size)));
                 continue;
             }
@@ -111,24 +110,34 @@ fn build_args(function: &Function, json_args: &[Value]) -> Result<Vec<Arg>, Stri
     Ok(out)
 }
 
+fn parse_ref_u64(val: Option<&Value>, label: &str) -> Result<u64, String> {
+    match val {
+        Some(Value::Number(n)) => n.as_u64().ok_or_else(|| format!("{label} must be a non-negative integer")),
+        Some(Value::String(s)) if !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) => s
+            .parse::<u64>()
+            .map_err(|_| format!("{label} must be a non-negative integer")),
+        _ => Err(format!("{label} must be a non-negative integer")),
+    }
+}
+
 /// Coerce a JSON arg into a `DynSolValue` for the given type, via alloy's human-readable parser.
 fn coerce(ty: &DynSolType, val: &Value) -> Result<DynSolValue, String> {
-    let s = to_coerce_string(val);
+    let s = to_coerce_string(val)?;
     ty.coerce_str(&s)
         .map_err(|e| format!("cannot coerce `{s}` to {ty:?}: {e}"))
 }
 
-fn to_coerce_string(val: &Value) -> String {
+fn to_coerce_string(val: &Value) -> Result<String, String> {
     match val {
-        Value::String(s) => s.clone(),
-        Value::Number(n) => n.to_string(),
-        Value::Bool(b) => b.to_string(),
+        Value::String(s) => Ok(s.clone()),
+        Value::Number(n) => Ok(n.to_string()),
+        Value::Bool(b) => Ok(b.to_string()),
         Value::Array(items) => {
-            let inner: Vec<String> = items.iter().map(to_coerce_string).collect();
-            format!("[{}]", inner.join(","))
+            let inner: Result<Vec<String>, String> = items.iter().map(to_coerce_string).collect();
+            Ok(format!("[{}]", inner?.join(",")))
         }
-        Value::Null => String::new(),
-        Value::Object(_) => val.to_string(),
+        Value::Null => Err("null is not a valid Solidity argument".into()),
+        Value::Object(_) => Ok(val.to_string()),
     }
 }
 
@@ -223,5 +232,11 @@ mod tests {
         assert!(validate_json_numbers(&json!({"args": [[9007199254740993u64]]})).is_err());
         assert!(validate_json_numbers(&json!({"args": [["9007199254740993"]]})).is_ok());
         assert!(validate_json_numbers(&json!({"args": [9007199254740991u64]})).is_ok());
+    }
+    #[test]
+    fn partial_ref_and_null_args_do_not_panic_or_silently_coerce() {
+        assert!(parse_ref_u64(None, "ref.offset").is_err());
+        assert_eq!(parse_ref_u64(Some(&json!("32")), "ref.size").unwrap(), 32);
+        assert!(to_coerce_string(&Value::Null).is_err());
     }
 }

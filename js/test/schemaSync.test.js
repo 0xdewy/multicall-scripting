@@ -7,12 +7,15 @@ import { readFileSync } from "fs";
 import { fileURLToPath } from "url";
 import { dirname, join } from "path";
 
+import schemaJs from "../offset-schema.js";
+
 const here = dirname(fileURLToPath(import.meta.url));
 const canonical = JSON.parse(readFileSync(join(here, "..", "..", "schema", "offset-schema.json"), "utf8"));
 const mirror = JSON.parse(readFileSync(join(here, "..", "offset-schema.json"), "utf8"));
 
 describe("schema mirror", () => {
-    test("js/offset-schema.json matches canonical schema/offset-schema.json", () => {
+    test("js/offset-schema.json and js/offset-schema.js match canonical schema/offset-schema.json", () => {
         expect(mirror).toEqual(canonical);
+        expect(schemaJs).toEqual(canonical);
     });
 });

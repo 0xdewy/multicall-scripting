@@ -7,7 +7,7 @@
 // pointers of the encoded calldata. Anything whose position cannot be known before execution
 // (a second dynamic value, arrays of dynamic elements) is rejected instead of guessed.
 
-import { encodeFunctionData, getAbiItem, getAddress } from "viem";
+import { encodeFunctionData, getAbiItem } from "viem";
 import {
     STATIC_CALL_FLAG,
     CALL_FLAG,
@@ -35,18 +35,6 @@ function uint256(value, label) {
     catch { throw new Error(`${label} must fit uint256`); }
     if (parsed < 0n || parsed >= (1n << 256n)) throw new Error(`${label} must fit uint256`);
     return parsed;
-}
-
-function address(value) {
-    try { return getAddress(value); }
-    catch { throw new Error(`Invalid target address: ${value}`); }
-}
-
-function bytes(value) {
-    if (typeof value !== "string" || !/^0x(?:[0-9a-fA-F]{2})*$/.test(value)) {
-        throw new Error("Calldata must be an even-length hex string");
-    }
-    return value;
 }
 
 // =============================== ABI layout ===============================
@@ -109,7 +97,7 @@ function locate(params, base, path, calldata) {
     let headPos = base;
     for (let i = 0; i < params.length; i++) {
         const p = params[i];
-        if (typeof key === "number" ? key === i : p.name === key) return locateIn(p, headPos, base, rest, calldata);
+        if (typeof key === "number" ? key === i : (p.name || String(i)) === key) return locateIn(p, headPos, base, rest, calldata);
         headPos += headSize(p);
     }
     throw new Error(`cannot locate argument ${key}`);
@@ -160,7 +148,7 @@ export class Descriptor {
         if (!this.isDynamic) throw new Error(`${this.type} is static; with_length() is only for bytes, string and T[] return values`);
         if (!Number.isSafeInteger(n) || n < 0) throw new Error(`${this.type} length must be a non-negative integer`);
         const size = this.elementParam ? WORD + n * staticSize(this.elementParam) : WORD + pad32(n);
-        if (size > 0xFFFF) throw new Error("returnDataSize is too large");
+        if (this.offset + size > 0xFFFF) throw new Error("returnDataSize is too large");
         this.length = n;
         this.requiresLength = false;
         this.size = size;
@@ -186,7 +174,7 @@ function arrayProxy(desc) {
                     for (let i = 0; i < (target.length ?? 0); i++) yield receiver[i];
                 };
             }
-            const index = typeof prop === "string" ? Number(prop) : NaN;
+            const index = typeof prop === "string" && /^(0|[1-9]\d*)$/.test(prop) ? Number(prop) : NaN;
             if (!Number.isInteger(index) || index < 0) return Reflect.get(target, prop, receiver);
             if (target.unsupported) throw new Error(target.unsupported);
             if (target.requiresLength) throw new Error(`${target.type}: call with_length(n) before indexing elements`);
@@ -275,12 +263,16 @@ function prepare(value, param) {
     }
     if (param.type === "tuple") {
         const entries = param.components.map((c, i) => {
-            const v = Array.isArray(value) ? value[i] : value[c.name];
+            const v = Array.isArray(value) ? value[i] : value[c.name || String(i)];
             return [c.name || String(i), prepare(v, c)];
         });
         return Array.isArray(value) ? entries.map(([, v]) => v) : Object.fromEntries(entries);
     }
     if (/^u?int\d*$/.test(param.type)) {
+        if (!["bigint", "string", "number"].includes(typeof value)
+            || (typeof value === "string" && value.trim() === "")) {
+            throw new Error(`Expected an integer for ${param.type}`);
+        }
         if (typeof value === "number" && !Number.isSafeInteger(value)) throw new Error("Use BigInt or a string for large integers");
         return BigInt(value);
     }
@@ -384,11 +376,6 @@ export class TransactionBuilder {
             const vars = call.memTargets.length;
             if (vars > PARTIAL_RETURN_VARS) {
                 throw new Error(`Call #${i}: Too many variables (${vars}) from one call; at most ${PARTIAL_RETURN_VARS} return-value slices can be used per call`);
-            }
-            for (let j = 0; j < call.returnOffsets.length; j++) {
-                if (Number(call.returnOffsets[j]) + Number(call.resultLengths[j]) > Number(call.returnDataSize)) {
-                    throw new Error(`Call #${i} variable ${j}: return data slice exceeds returnDataSize`);
-                }
             }
 
             const flag = Number(call.calltype_flag);

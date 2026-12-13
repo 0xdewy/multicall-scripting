@@ -12,6 +12,7 @@
   "files": [
     "index.js",
     "encoding.js",
+    "offset-schema.js",
     "offset-schema.json",
     "abi.js",
     "enso.js",

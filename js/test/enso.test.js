@@ -8,6 +8,8 @@ import {
 const CALLER = "0x00000000000000000000000000000000000000AA";
 const TOKEN = "0x00000000000000000000000000000000000000bb";
 const RECEIVER = "0x00000000000000000000000000000000000000cc";
+const ATTACKER = "0x00000000000000000000000000000000000000dd";
+const NATIVE_TOKEN = "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE";
 const ABI = parseAbi(["function executeShortcut(bytes32,bytes32,bytes32[],bytes[]) payable returns (bytes[])"]);
 const ZERO = `0x${"00".repeat(32)}`;
 const stateWord = (value) => `0x${BigInt(value).toString(16).padStart(64, "0")}`;
@@ -129,28 +131,91 @@ describe("Enso delegate translator", () => {
         expect(() => buildEnsoDelegateBatch(route, options)).toThrow("above policy.maxEthSpend");
     });
 
-    test("rejects permit-style authorization that the approval policy cannot bound", () => {
-        const permit2 = command("0x87517c45", 0x01, [0, 1, 2, 3], 0xff);
-        expect(() => inspectEnsoDelegateRoute(
-            response([permit2], [addressWord(TOKEN), addressWord(RECEIVER), stateWord(1), stateWord(1)]),
-            {caller: CALLER, routingStrategy: "delegate", chainId: 1},
-        )).toThrow("unsupported permit or Permit2 authorization");
+    test("rejects permit, Permit2, and enforces bounds on legacy increaseApproval", () => {
+        for (const selector of ["0x87517c45", "0x2b67b570", "0x2a2d80d1", "0x36c78516", "0x0d58b1db"]) {
+            const call = command(selector, 0x01, [0, 1, 2, 3], 0xff);
+            expect(() => inspectEnsoDelegateRoute(
+                response([call], [addressWord(TOKEN), addressWord(RECEIVER), stateWord(1), stateWord(1)]),
+                {caller: CALLER},
+            )).toThrow("unsupported permit or Permit2 authorization");
+        }
+        const inc = command("0xd73dd623", 0x01, [0, 1], 0xff);
+        expect(() => buildEnsoDelegateBatch(
+            response([inc], [addressWord(RECEIVER), stateWord(50)]),
+            {caller: CALLER, policy: {maxEthSpend: 0n, allowedTargets: [TOKEN], allowedApprovals: []}},
+        )).toThrow("is not allowed by policy");
     });
 
-    test("pins the supported chain and exact differential simulation deltas", () => {
+    test("rejects approvals with runtime-computed operator or amount", () => {
+        const balanceOf = command("0x70a08231", 0x02, [0], 2);
+        const chainedApproveAmount = command("0x095ea7b3", 0x01, [1, 2], 0xff);
+        const chainedApproveOp = command("0x095ea7b3", 0x01, [2, 3], 0xff);
+        const chainedSetAll = command("0xa22cb465", 0x01, [1, 2], 0xff);
+        const state = [addressWord(CALLER), addressWord(RECEIVER), "0x", stateWord(0)];
+        for (const call of [chainedApproveAmount, chainedApproveOp, chainedSetAll]) {
+            expect(() => inspectEnsoDelegateRoute(response([balanceOf, call], state), {
+                caller: CALLER, routingStrategy: "delegate", chainId: 1,
+            })).toThrow("runtime-computed operator or amount");
+        }
+    });
+
+    test("blocks transfers to unallowlisted recipients and runtime-computed transfer recipients", () => {
+        const drain = command("0xa9059cbb", 0x01, [0, 1], 0xff);
+        const decoy = command("0x70a08231", 0x02, [2], 0xff);
+        const base = {caller: CALLER, routingStrategy: "delegate", chainId: 1};
+        expect(() => buildEnsoDelegateBatch(
+            response([drain, decoy], [addressWord(ATTACKER), stateWord(100), addressWord(RECEIVER)]),
+            {...base, policy: {
+                maxEthSpend: 0n, allowedTargets: [TOKEN], expectedReceiver: RECEIVER,
+                expectedInputToken: TOKEN, expectedOutputToken: TOKEN,
+            }},
+        )).toThrow("is not allowed by policy");
+        const balanceOf = command("0x70a08231", 0x02, [0], 2);
+        const chainedTransfer = command("0xa9059cbb", 0x01, [2, 1], 0xff);
+        expect(() => inspectEnsoDelegateRoute(
+            response([balanceOf, chainedTransfer], [addressWord(CALLER), stateWord(100), "0x"]),
+            base,
+        )).toThrow("runtime-computed recipient");
+    });
+
+    test("accepts routes without forcing token substring checks or mainnet-only chainId", () => {
+        const unwrap = command("0x2e1a7d4d", 0x01, [0], 0xff);
+        const result = buildEnsoDelegateBatch(
+            response([unwrap], [stateWord(50)]),
+            {caller: CALLER, policy: {maxEthSpend: 0n, allowedTargets: [TOKEN]}},
+        );
+        expect(result.batchHash).toMatch(/^0x[0-9a-f]{64}$/);
+    });
+
+    test("pins forkBlock, batchHash and exact differential simulation deltas", () => {
         expect(ENSO_COMPATIBILITY.weirollCommit).toHaveLength(40);
-        expect(() => inspectEnsoDelegateRoute(response([], []), {
-            caller: CALLER, routingStrategy: "delegate", chainId: 10,
-        })).toThrow("pinned to chain 1");
         const routeHash = `0x${"12".repeat(32)}`;
-        expect(assertEnsoSimulation({routeHash, chainId: 1, forkBlock: 1,
-            enso: {routeHash, inputDelta: 10n, outputDelta: 20n},
-            scripter: {routeHash, inputDelta: 10n, outputDelta: 20n},
+        const batchHash = `0x${"34".repeat(32)}`;
+        expect(assertEnsoSimulation({routeHash, batchHash, chainId: 8453, forkBlock: 100,
+            enso: {routeHash, forkBlock: 100, inputDelta: 10n, outputDelta: 20n},
+            scripter: {routeHash, batchHash, forkBlock: 100, inputDelta: 10n, outputDelta: 20n},
             minOutput: 19n, maxInput: 10n,
+            otherAssetDeltas: [{asset: TOKEN, ensoDelta: 0n, scripterDelta: 0n}],
         })).toEqual({inputDelta: 10n, outputDelta: 20n});
-        expect(() => assertEnsoSimulation({routeHash, chainId: 1, forkBlock: 1,
-            enso: {routeHash, inputDelta: 10n, outputDelta: 20n},
-            scripter: {routeHash, inputDelta: 11n, outputDelta: 20n},
+        expect(() => assertEnsoSimulation({routeHash, batchHash, chainId: 1, forkBlock: 100,
+            enso: {routeHash, forkBlock: 100, inputDelta: 10n, outputDelta: 20n},
+            scripter: {routeHash, batchHash, forkBlock: 101, inputDelta: 10n, outputDelta: 20n},
+            minOutput: 0n, maxInput: 20n,
+        })).toThrow("same forkBlock");
+        expect(() => assertEnsoSimulation({routeHash, batchHash, chainId: 1, forkBlock: 100,
+            enso: {routeHash, forkBlock: 100, inputDelta: 10n, outputDelta: 20n},
+            scripter: {routeHash, batchHash: `0x${"56".repeat(32)}`, forkBlock: 100, inputDelta: 10n, outputDelta: 20n},
+            minOutput: 0n, maxInput: 20n,
+        })).toThrow("batchHash");
+        expect(() => assertEnsoSimulation({routeHash, batchHash, chainId: 1, forkBlock: 100,
+            enso: {routeHash, forkBlock: 100, inputDelta: 10n, outputDelta: 20n},
+            scripter: {routeHash, batchHash, forkBlock: 100, inputDelta: 10n, outputDelta: 20n},
+            minOutput: 0n, maxInput: 20n,
+            otherAssetDeltas: [{asset: TOKEN, ensoDelta: -5n, scripterDelta: -5n}],
+        })).toThrow("unexpected outflow");
+        expect(() => assertEnsoSimulation({routeHash, batchHash, chainId: 1, forkBlock: 100,
+            enso: {routeHash, forkBlock: 100, inputDelta: 10n, outputDelta: 20n},
+            scripter: {routeHash, batchHash, forkBlock: 100, inputDelta: 11n, outputDelta: 20n},
             minOutput: 0n, maxInput: 20n,
         })).toThrow("different balance deltas");
     });

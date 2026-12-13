@@ -1,4 +1,6 @@
-import { decodeFunctionData, encodeAbiParameters, getAddress, keccak256, parseAbi } from "viem";
+import {
+    bytesToHex, decodeFunctionData, encodeAbiParameters, getAddress, hexToBytes, keccak256, parseAbi,
+} from "viem";
 import { callPartialReturn, stateChangingCall, staticCall, staticCallPartialReturn } from "./encoding.js";
 
 const EXECUTE_SHORTCUT_ABI = parseAbi([
@@ -10,10 +12,14 @@ const VARIABLE = 0x80, VALUE_MASK = 0x7f, END = 0xff;
 const USE_STATE = 0xfe, ARRAY_START = 0xfd, TUPLE_START = 0xfc, DYNAMIC_END = 0xfb;
 const SPECIAL_INDICES = new Set([USE_STATE, ARRAY_START, TUPLE_START, DYNAMIC_END]);
 const IDENTITY_PRECOMPILE = "0x0000000000000000000000000000000000000004";
-const NATIVE_TOKEN = "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE";
-const APPROVE = "0x095ea7b3", INCREASE_ALLOWANCE = "0x39509351", SET_APPROVAL_FOR_ALL = "0xa22cb465";
-const APPROVAL_SELECTORS = new Set([APPROVE, INCREASE_ALLOWANCE, SET_APPROVAL_FOR_ALL]);
-const UNSUPPORTED_AUTHORIZATION_SELECTORS = new Set(["0xd505accf", "0x8fcbaf0c", "0x87517c45"]);
+const APPROVE = "0x095ea7b3", INCREASE_ALLOWANCE = "0x39509351", INCREASE_APPROVAL = "0xd73dd623", SET_APPROVAL_FOR_ALL = "0xa22cb465";
+const APPROVAL_SELECTORS = new Set([APPROVE, INCREASE_ALLOWANCE, INCREASE_APPROVAL, SET_APPROVAL_FOR_ALL]);
+const TRANSFER = "0xa9059cbb";
+const TRANSFER_FROM_SELECTORS = new Set(["0x23b872dd", "0x42842e0e", "0xb88d4fde", "0xf242432a", "0x2eb2c2d6"]);
+// EIP-2612 permit, DAI permit, Permit2 approve, Permit2 permit (single/batch), Permit2 transferFrom (single/batch)
+const UNSUPPORTED_AUTHORIZATION_SELECTORS = new Set([
+    "0xd505accf", "0x8fcbaf0c", "0x87517c45", "0x2b67b570", "0x2a2d80d1", "0x36c78516", "0x0d58b1db",
+]);
 
 /** Compatibility boundary reviewed against Enso's Weiroll v1.4.1 deployment. */
 export const ENSO_COMPATIBILITY = Object.freeze({
@@ -56,7 +62,7 @@ function uint256(value, label) {
 function word(value, label) {
     value = hex(value, label);
     if (byteLength(value) !== 32) throw new Error(`Enso ${label} must be 32 bytes`);
-    return Buffer.from(strip0x(value), "hex");
+    return hexToBytes(value);
 }
 
 function routeTransaction(entry, label, caller) {
@@ -120,7 +126,7 @@ function buildCalldata(selector, indices, slots, commandIndex) {
         }
     }
     return {
-        data: `0x${selector.toString("hex")}${heads.map(strip0x).join("")}${tails.filter(Boolean).map(strip0x).join("")}`,
+        data: `${bytesToHex(selector)}${heads.map(strip0x).join("")}${tails.filter(Boolean).map(strip0x).join("")}`,
         dependencies,
     };
 }
@@ -139,13 +145,22 @@ function calldataWord(data, index, label) {
     return `0x${data.slice(start, start + 64)}`;
 }
 
+function calldataAddress(data, index, label) {
+    const raw = calldataWord(data, index, label);
+    if (raw.slice(2, 26) !== "0".repeat(24)) throw new Error(`Enso ${label} has non-zero upper address bits`);
+    return address(`0x${raw.slice(-40)}`, label);
+}
+
 function approvalFor(call, index) {
     const selector = call.data.slice(0, 10);
     if (UNSUPPORTED_AUTHORIZATION_SELECTORS.has(selector)) {
         throw new Error(`Enso call #${index} uses unsupported permit or Permit2 authorization ${selector}`);
     }
     if (!APPROVAL_SELECTORS.has(selector)) return null;
-    const operator = address(`0x${calldataWord(call.data, 0, `call #${index}`).slice(-40)}`, `call #${index} approval operator`);
+    if (call.dependencies.some(({position}) => position < 68)) {
+        throw new Error(`Enso call #${index} approval uses a runtime-computed operator or amount`);
+    }
+    const operator = calldataAddress(call.data, 0, `call #${index} approval operator`);
     if (selector === SET_APPROVAL_FOR_ALL) {
         const enabled = BigInt(calldataWord(call.data, 1, `call #${index}`));
         if (enabled > 1n) throw new Error(`Enso call #${index} has an invalid setApprovalForAll boolean`);
@@ -156,9 +171,17 @@ function approvalFor(call, index) {
         kind: selector === APPROVE ? "approve" : "increaseAllowance"};
 }
 
-function addressEvidence(calls, expected) {
-    const needle = expected.slice(2).toLowerCase();
-    return calls.some(call => strip0x(call.data).toLowerCase().includes(needle));
+function transferFor(call, index) {
+    const selector = call.data.slice(0, 10);
+    const isTransfer = selector === TRANSFER;
+    if (!isTransfer && !TRANSFER_FROM_SELECTORS.has(selector)) return null;
+    const recipientWord = isTransfer ? 0 : 1;
+    const recipientPos = 4 + recipientWord * 32;
+    if (call.dependencies.some(({position}) => position === recipientPos)) {
+        throw new Error(`Enso call #${index} transfer uses a runtime-computed recipient`);
+    }
+    const recipient = calldataAddress(call.data, recipientWord, `call #${index} transfer recipient`);
+    return {callIndex: index, token: call.target, recipient, kind: isTransfer ? "transfer" : "transferFrom"};
 }
 
 function normalizeApproval(rule, index) {
@@ -171,20 +194,26 @@ function normalizeApproval(rule, index) {
     };
 }
 
-function enforcePolicy(inspected, policy) {
+function enforcePolicy(inspected, policy, caller) {
     if (!policy || typeof policy !== "object") throw new Error("Enso policy is required before building an executable batch");
     const maxEthSpend = uint256(policy.maxEthSpend, "policy.maxEthSpend");
     if (inspected.totalEthSpend > maxEthSpend) {
         throw new Error(`Enso route spends ${inspected.totalEthSpend} wei, above policy.maxEthSpend ${maxEthSpend}`);
     }
-    if (!Array.isArray(policy.allowedTargets) || policy.allowedTargets.length === 0) {
-        throw new Error("Enso policy.allowedTargets must be a non-empty independent allowlist");
+    if (inspected.value > maxEthSpend) {
+        throw new Error(`Enso outer value ${inspected.value} wei exceeds policy.maxEthSpend ${maxEthSpend}`);
     }
-    const allowedTargets = new Set(policy.allowedTargets.map((target, i) =>
-        address(target, `policy.allowedTargets[${i}]`).toLowerCase()));
-    for (const target of inspected.targets) {
-        if (target.toLowerCase() !== IDENTITY_PRECOMPILE && !allowedTargets.has(target.toLowerCase())) {
-            throw new Error(`Enso target ${target} is not allowed by policy`);
+    let allowedTargets = null;
+    if (policy.allowedTargets !== undefined) {
+        if (!Array.isArray(policy.allowedTargets) || policy.allowedTargets.length === 0) {
+            throw new Error("Enso policy.allowedTargets must be a non-empty array when provided");
+        }
+        allowedTargets = new Set(policy.allowedTargets.map((target, i) =>
+            address(target, `policy.allowedTargets[${i}]`).toLowerCase()));
+        for (const target of inspected.targets) {
+            if (target.toLowerCase() !== IDENTITY_PRECOMPILE && !allowedTargets.has(target.toLowerCase())) {
+                throw new Error(`Enso target ${target} is not allowed by policy`);
+            }
         }
     }
     const approvals = (policy.allowedApprovals ?? []).map(normalizeApproval);
@@ -195,18 +224,24 @@ function enforcePolicy(inspected, policy) {
             throw new Error(`Enso ${approval.kind} exceeds policy for ${approval.token} and ${approval.operator}`);
         }
     }
-    const receiver = address(policy.expectedReceiver, "policy.expectedReceiver");
-    if (!addressEvidence(inspected.calls, receiver)) {
-        throw new Error(`Enso expected receiver ${receiver} is not present in translated calldata`);
-    }
-    const inputToken = address(policy.expectedInputToken, "policy.expectedInputToken");
-    const outputToken = address(policy.expectedOutputToken, "policy.expectedOutputToken");
-    const hasInput = inputToken === NATIVE_TOKEN
-        ? inspected.totalEthSpend > 0n
-        : inspected.targets.includes(inputToken) || addressEvidence(inspected.calls, inputToken);
-    if (!hasInput) throw new Error(`Enso expected input token ${inputToken} is not present in the translated route`);
-    if (!inspected.targets.includes(outputToken) && !addressEvidence(inspected.calls, outputToken)) {
-        throw new Error(`Enso expected output token ${outputToken} is not present in the translated route`);
+    const receiver = policy.expectedReceiver !== undefined
+        ? address(policy.expectedReceiver, "policy.expectedReceiver")
+        : null;
+    if (receiver !== null || policy.allowedTransferRecipients !== undefined || allowedTargets !== null) {
+        const extra = policy.allowedTransferRecipients !== undefined
+            ? policy.allowedTransferRecipients.map((recipient, i) =>
+                address(recipient, `policy.allowedTransferRecipients[${i}]`).toLowerCase())
+            : (allowedTargets ?? []);
+        const allowedRecipients = new Set([
+            caller.toLowerCase(),
+            ...(receiver ? [receiver.toLowerCase()] : []),
+            ...extra,
+        ]);
+        for (const transfer of inspected.transfers) {
+            if (!allowedRecipients.has(transfer.recipient.toLowerCase())) {
+                throw new Error(`Enso ${transfer.kind} on ${transfer.token} to ${transfer.recipient} is not allowed by policy`);
+            }
+        }
     }
 }
 
@@ -223,12 +258,9 @@ export async function verifyEnsoCompatibility(client, {chainId = ENSO_COMPATIBIL
 }
 
 /** Decode the representable subset without authorizing it for execution. */
-export function inspectEnsoDelegateRoute(response, {caller, routingStrategy, chainId}) {
+export function inspectEnsoDelegateRoute(response, {caller, routingStrategy = "delegate"} = {}) {
     if (routingStrategy !== "delegate") {
         throw new Error("Only Enso delegate responses expose a program for direct Scripter execution");
-    }
-    if (chainId !== ENSO_COMPATIBILITY.chainId) {
-        throw new Error(`Enso compatibility is pinned to chain ${ENSO_COMPATIBILITY.chainId}`);
     }
     if (!response || typeof response !== "object") throw new Error("Enso response must be an object");
     const executionAccount = address(caller, "caller");
@@ -269,7 +301,7 @@ export function inspectEnsoDelegateRoute(response, {caller, routingStrategy, cha
         } else {
             indices = [...command.subarray(5, 11)];
         }
-        const target = address(`0x${command.subarray(12).toString("hex")}`, `command #${commandIndex} target`);
+        const target = address(bytesToHex(command.subarray(12)), `command #${commandIndex} target`);
         let value = 0n;
         if (calltype === VALUECALL) {
             const valueIndex = indices.shift();
@@ -285,7 +317,7 @@ export function inspectEnsoDelegateRoute(response, {caller, routingStrategy, cha
         let built;
         if (flags & DATA) {
             const dataIndex = indices[0];
-            if (dataIndex === undefined || dataIndex === END || SPECIAL_INDICES.has(dataIndex)) {
+            if (dataIndex === undefined || dataIndex === END || (dataIndex & VARIABLE) || SPECIAL_INDICES.has(dataIndex)) {
                 throw new Error(`Enso command #${commandIndex} has an unsupported raw calldata reference`);
             }
             const dataSlot = readState(slots, dataIndex, commandIndex, "raw calldata");
@@ -298,7 +330,9 @@ export function inspectEnsoDelegateRoute(response, {caller, routingStrategy, cha
         calls.push({target, data: built.data, value, isStatic: calltype === STATICCALL, dependencies: built.dependencies});
         const output = command[11];
         if (output === END) continue;
-        if (output === USE_STATE) throw new Error(`Enso command #${commandIndex} replaces the complete Weiroll state`);
+        if (SPECIAL_INDICES.has(output)) {
+            throw new Error(`Enso command #${commandIndex} uses unsupported Weiroll output index 0x${output.toString(16)}`);
+        }
         const outputSlot = output & VALUE_MASK;
         if (outputSlot >= slots.length) throw new Error(`Enso command #${commandIndex} writes missing state slot ${outputSlot}`);
         slots[outputSlot] = {data: "0x", producer: callIndex, dynamic: Boolean((flags & TUPLE_RETURN) || (output & VARIABLE))};
@@ -366,30 +400,60 @@ export function inspectEnsoDelegateRoute(response, {caller, routingStrategy, cha
     const requiredValue = preTransactions.reduce((sum, tx) => sum + tx.value, main.value);
     const totalEthSpend = msgValues.reduce((sum, value) => sum + value, 0n);
     const approvals = expanded.map(approvalFor).filter(Boolean);
-    return {batch: {targets, offsets, calldatas: packFrames(expanded), msgValues}, value: requiredValue,
+    const transfers = expanded.map(transferFor).filter(Boolean);
+    const calldatas = packFrames(expanded);
+    const batchHash = keccak256(encodeAbiParameters(
+        [{type: "address[]"}, {type: "uint256[]"}, {type: "bytes"}, {type: "uint256[]"}, {type: "uint256"}],
+        [targets, offsets, calldatas, msgValues, requiredValue],
+    ));
+    return {batch: {targets, offsets, calldatas, msgValues}, value: requiredValue,
         commandCount: expanded.length - preTransactions.length,
         relayCount: relays.reduce((sum, indexes) => sum + indexes.length, 0),
-        totalEthSpend, targets: [...new Set(targets)], approvals,
+        totalEthSpend, targets: [...new Set(targets)], approvals, transfers,
         calls: expanded.map(({target, data, value, isStatic}) => ({target, data, value, isStatic})),
-        compatibility: ENSO_COMPATIBILITY, routeHash};
+        compatibility: ENSO_COMPATIBILITY, routeHash, batchHash};
 }
 
 /** Translate and authorize an Enso route under an explicit wallet policy. */
 export function buildEnsoDelegateBatch(response, options) {
     const inspected = inspectEnsoDelegateRoute(response, options);
-    enforcePolicy(inspected, options?.policy);
+    enforcePolicy(inspected, options?.policy, address(options.caller, "caller"));
     return inspected;
 }
 
+function int256(value, label) {
+    if (!["bigint", "string", "number"].includes(typeof value)
+        || (typeof value === "string" && value.trim() === "")
+        || (typeof value === "number" && !Number.isSafeInteger(value))) {
+        throw new Error(`Enso ${label} must fit int256`);
+    }
+    let parsed;
+    try { parsed = BigInt(value); }
+    catch { throw new Error(`Enso ${label} must fit int256`); }
+    if (parsed < -(1n << 255n) || parsed >= (1n << 255n)) throw new Error(`Enso ${label} must fit int256`);
+    return parsed;
+}
+
 /** Gate signing on an exact differential fork simulation and application-level bounds. */
-export function assertEnsoSimulation({routeHash, chainId, forkBlock, enso, scripter, minOutput, maxInput}) {
+export function assertEnsoSimulation({
+    routeHash, batchHash, chainId, forkBlock, enso, scripter, minOutput, maxInput, otherAssetDeltas = [],
+} = {}) {
     if (!enso || !scripter) throw new Error("Both Enso and Scripter simulation results are required");
     if (!/^0x[0-9a-fA-F]{64}$/.test(routeHash ?? "")) throw new Error("A valid translated routeHash is required");
-    if (chainId !== ENSO_COMPATIBILITY.chainId) throw new Error(`Simulation must use chain ${ENSO_COMPATIBILITY.chainId}`);
+    if (!/^0x[0-9a-fA-F]{64}$/.test(batchHash ?? "")) throw new Error("A valid translated batchHash is required");
+    if (chainId !== undefined && (!Number.isSafeInteger(chainId) || chainId <= 0)) {
+        throw new Error("Simulation chainId must be a positive safe integer");
+    }
     if (!Number.isSafeInteger(forkBlock) || forkBlock <= 0) throw new Error("Simulation forkBlock must be a positive safe integer");
+    if (enso.forkBlock !== forkBlock || scripter.forkBlock !== forkBlock) {
+        throw new Error("Enso and Scripter simulations must run at the same forkBlock");
+    }
     if (enso.routeHash?.toLowerCase() !== routeHash.toLowerCase()
         || scripter.routeHash?.toLowerCase() !== routeHash.toLowerCase()) {
         throw new Error("Simulation results do not match the translated routeHash");
+    }
+    if (scripter.batchHash?.toLowerCase() !== batchHash.toLowerCase()) {
+        throw new Error("Scripter simulation does not match the translated batchHash");
     }
     const ensoOutput = uint256(enso.outputDelta, "simulation.enso.outputDelta");
     const scripterOutput = uint256(scripter.outputDelta, "simulation.scripter.outputDelta");
@@ -397,6 +461,18 @@ export function assertEnsoSimulation({routeHash, chainId, forkBlock, enso, scrip
     const scripterInput = uint256(scripter.inputDelta, "simulation.scripter.inputDelta");
     if (ensoOutput !== scripterOutput || ensoInput !== scripterInput) {
         throw new Error("Enso and Scripter fork simulations have different balance deltas");
+    }
+    if (!Array.isArray(otherAssetDeltas)) throw new Error("simulation.otherAssetDeltas must be an array");
+    for (let i = 0; i < otherAssetDeltas.length; i++) {
+        const entry = otherAssetDeltas[i];
+        const ensoDelta = int256(entry?.ensoDelta, `simulation.otherAssetDeltas[${i}].ensoDelta`);
+        const scripterDelta = int256(entry?.scripterDelta, `simulation.otherAssetDeltas[${i}].scripterDelta`);
+        if (ensoDelta !== scripterDelta) {
+            throw new Error(`Enso and Scripter simulations differ on other asset delta #${i}`);
+        }
+        if (scripterDelta < 0n) {
+            throw new Error(`Scripter simulation has an unexpected outflow on other asset #${i}`);
+        }
     }
     if (scripterOutput < uint256(minOutput, "simulation.minOutput")) throw new Error("Scripter simulation output is below minOutput");
     if (scripterInput > uint256(maxInput, "simulation.maxInput")) throw new Error("Scripter simulation input is above maxInput");

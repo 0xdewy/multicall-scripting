@@ -39,8 +39,6 @@ pub enum BuildError {
     TypeMismatch { from: String, to: String },
     #[error("call #{call}: too many variables ({count}) from one call")]
     TooManyVars { call: usize, count: usize },
-    #[error("call #{call} variable {var}: return data slice exceeds returnDataSize")]
-    SliceExceedsReturnData { call: usize, var: usize },
     #[error("unsupported: {0}")]
     Unsupported(String),
     #[error("type resolution failed: {0}")]
@@ -85,7 +83,7 @@ impl ReturnRef {
             element_size: None,
             length: None,
             unsupported: None,
-            ty: String::new(),
+            ty: "ref".into(),
         }
     }
 
@@ -366,14 +364,6 @@ impl TransactionBuilder {
                     call: call_index,
                     count: call.mem_targets.len(),
                 });
-            }
-            for j in 0..call.return_offsets.len() {
-                if call.return_offsets[j] + call.result_lengths[j] > call.return_data_size {
-                    return Err(BuildError::SliceExceedsReturnData {
-                        call: call_index,
-                        var: j,
-                    });
-                }
             }
 
             let offset = if call.calltype_flag == codec::STATIC_CALL_FLAG {

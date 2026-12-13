@@ -57,7 +57,6 @@ contract MulticallScripterReadOnly is Constants {
             function splice(offset, data, size, nextArgs, regionEnd) {
                 let retSize := and(shr(8, offset), 0xFFFF)
                 let numVars := and(offset, 0xFF)
-                if gt(numVars, PARTIAL_RETURN_VARS) { failOffset(offset) }
                 if lt(size, retSize) { fail(0xcbce8a22) } // InsufficientReturnData()
 
                 for { let u := 0 } lt(u, numVars) { u := add(u, 1) } {
@@ -83,13 +82,27 @@ contract MulticallScripterReadOnly is Constants {
                 if iszero(or(isPartial, or(eq(calltype, STATIC_CALL_FLAG), eq(calltype, CALL_FLAG)))) {
                     failOffset(offset)
                 }
+                if and(isPartial, gt(and(offset, 0xFF), PARTIAL_RETURN_VARS)) {
+                    failOffset(offset)
+                }
 
                 let argsLen := mload(ptr)
                 let args := add(ptr, 0x20)
                 nextPtr := add(args, and(add(argsLen, 31), not(31)))
                 if or(gt(argsLen, regionEnd), gt(nextPtr, regionEnd)) { fail(0xd558ad4e) }
 
-                if iszero(staticcall(gas(), target, add(ptr, 0x20), argsLen, 0x00, 0x00)) {
+                let retSize := 0
+                let memTarget := 0
+                if iszero(isPartial) {
+                    retSize := and(offset, 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF)
+                    if retSize {
+                        memTarget :=
+                            add(add(nextPtr, 0x20), and(shr(120, offset), 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF))
+                        if gt(add(memTarget, retSize), regionEnd) { fail(0xd558ad4e) } // InvalidMemoryTarget()
+                    }
+                }
+
+                if iszero(staticcall(gas(), target, args, argsLen, 0x00, 0x00)) {
                     let data := mload(0x40)
                     returndatacopy(data, 0x00, returndatasize())
                     revert(data, returndatasize())
@@ -103,12 +116,8 @@ contract MulticallScripterReadOnly is Constants {
                 switch isPartial
                 // regular: [8][8][120 memTarget][120 returnSize]
                 case 0 {
-                    let retSize := and(offset, 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF)
                     if retSize {
-                        if lt(size, retSize) { fail(0xcbce8a22)} // InsufficientReturnData()
-                        let memTarget :=
-                            add(add(nextPtr, 0x20), and(shr(120, offset), 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF))
-                        if gt(add(memTarget, retSize), regionEnd) { fail(0xd558ad4e) } // InvalidMemoryTarget()
+                        if lt(size, retSize) { fail(0xcbce8a22) } // InsufficientReturnData()
                         mcopy(memTarget, data, retSize)
                     }
                 }

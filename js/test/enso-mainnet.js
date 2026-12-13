@@ -107,7 +107,7 @@ async function compare(label, outputToken, response, required) {
         console.log(message);
         return null;
     }
-    const {batch, value, commandCount, relayCount, routeHash} = translated;
+    const {batch, value, commandCount, relayCount, routeHash, batchHash} = translated;
     const snapshot = await client.request({method: "evm_snapshot"});
     await client.request({method: "anvil_setCode", params: [account.address, `0xef0100${ENSO_EIP7702.slice(2)}`]});
     const ensoEthBefore = await client.getBalance({address: account.address});
@@ -143,13 +143,16 @@ async function compare(label, outputToken, response, required) {
     const received = await client.readContract({address: outputToken, abi: erc20, functionName: "balanceOf", args: [receiver]}) - scripterBefore;
     const scripterInput = scripterEthBefore - await client.getBalance({address: account.address})
         - receipt.gasUsed * receipt.effectiveGasPrice;
-    let minimum = 0n;
+    // Rehearsal-only fallback when the API omits minAmountOut; production callers must pass an
+    // independent quote's minOutput rather than trusting the route response.
+    let minimum = 1n;
     if (response.minAmountOut !== undefined) {
         minimum = Array.isArray(response.minAmountOut) ? BigInt(response.minAmountOut[0]) : BigInt(response.minAmountOut);
     }
-    assertEnsoSimulation({routeHash, chainId: 1, forkBlock: Number(info.forkConfig.forkBlockNumber),
-        enso: {routeHash, inputDelta: ensoInput, outputDelta: ensoReceived},
-        scripter: {routeHash, inputDelta: scripterInput, outputDelta: received},
+    const forkBlock = Number(info.forkConfig.forkBlockNumber);
+    assertEnsoSimulation({routeHash, batchHash, chainId: 1, forkBlock,
+        enso: {routeHash, forkBlock, inputDelta: ensoInput, outputDelta: ensoReceived},
+        scripter: {routeHash, batchHash, forkBlock, inputDelta: scripterInput, outputDelta: received},
         minOutput: minimum, maxInput: amountIn,
     });
     const delta = receipt.gasUsed - ensoGas;
