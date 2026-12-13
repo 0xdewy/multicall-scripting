@@ -6,7 +6,8 @@ import {MulticallScripter} from "../src/MulticallScripter.sol";
 import {MulticallScripterReadOnly} from "../src/MulticallScripterReadOnly.sol";
 import {SevenSevenZeroTwoCaller} from "../src/7702Caller.sol";
 
-/// @dev Deterministic CREATE2 deployment on any EVM chain with the Arachnid factory.
+/// @dev Deterministic CREATE2 deployment on any Cancun+ EVM chain with the Arachnid factory.
+/// SevenSevenZeroTwoCaller requires Prague (EIP-7702) for EOA delegation.
 /// Re-running checks existing runtime bytecode rather than failing on CREATE2 collisions.
 contract Deploy is Script {
     bytes32 public constant SALT = bytes32(uint256(0x4d756c746963616c6c5363726970746572));

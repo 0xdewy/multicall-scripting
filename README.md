@@ -15,7 +15,7 @@ Plain multicall (such as Multicall3) only batches independent calls. When step 3
 | `MulticallScripter` | [`src/MulticallScripter.sol`](src/MulticallScripter.sol) | Stateless Yul executor (`execute(targets, offsets, calldatas, values)`). |
 | `MulticallScripterReadOnly` | [`src/MulticallScripterReadOnly.sol`](src/MulticallScripterReadOnly.sol) | `view` twin: runs every call via `staticcall` and returns `bytes[]` of all return data. |
 | `SevenSevenZeroTwoCaller` | [`src/7702Caller.sol`](src/7702Caller.sol) | Optional EIP-7702 delegate so an EOA can run batches as itself or via EIP-712 signed relayer calls. |
-| `multicall-scripter` (JS) | [`js/`](js/) | `TransactionBuilder`, offset codec, CLI (`tx-builder`), and Enso route translator (`multicall-scripter/enso`). |
+| `multicall-scripter` (JS) | [`js/`](js/) | `TransactionBuilder`, offset codec, and CLI (`tx-builder`). |
 | `multicall-scripter` (Rust) | [`rust/`](rust/) | Alloy-based codec, builder (scalar + single dynamic value), and CLI (`tx-builder-rs`). |
 | Offset schema | [`schema/offset-schema.json`](schema/offset-schema.json) | Canonical 256-bit offset-word layout shared by Solidity, JS, and Rust. |
 
@@ -25,7 +25,7 @@ Plain multicall (such as Multicall3) only batches independent calls. When step 3
 git clone https://github.com/0xdewy/multicall-scripting && cd multicall-scripting
 forge install             # Solidity (Foundry)
 cd js && bun install      # JavaScript (Node 18+ or Bun)
-cd ../rust && cargo build # Rust (optional)
+cd ../rust && cargo build # Rust (optional; forge test needs bun and cargo on PATH for FFI suites)
 ```
 
 ### Chain a balance read into a transfer
@@ -111,70 +111,7 @@ Signature details:
 - **Helpers:** `hashExecute(...)` returns the digest to sign; `nonce()` returns the next nonce.
 - **Storage:** One ERC-7201 namespaced slot (`multicall-scripting.7702.nonce`). No owners, entry points, or admin functions.
 
-Removing EIP-7702 delegation preserves account storage and does **not** cancel unused signatures. To invalidate a pending nonce, sign and submit an empty batch with that nonce.
-
-## Enso route translation
-
-`multicall-scripter/enso` translates Enso `delegate` routes (Weiroll `executeShortcut` calldata) into direct `MulticallScripter` batches, removing the on-chain Weiroll interpreter overhead:
-
-```javascript
-import {
-  assertEnsoSimulation,
-  buildEnsoDelegateBatch,
-  verifyEnsoCompatibility,
-} from "multicall-scripter/enso";
-
-const route = await enso.getRouteData({
-  chainId,
-  fromAddress: DELEGATED_EOA,
-  routingStrategy: "delegate",
-  // tokenIn, tokenOut, amountIn, receiver, slippage...
-});
-
-// Optional on Ethereum mainnet: verify Enso's deployed EIP-7702 bytecode hash
-// await verifyEnsoCompatibility(publicClient);
-
-const { batch, value, routeHash, batchHash } = buildEnsoDelegateBatch(route, {
-  caller: DELEGATED_EOA,
-  policy: {
-    maxEthSpend: amountIn,
-    expectedReceiver: RECEIVER,
-    allowedTargets: APPROVED_PROTOCOL_TARGETS, // required independent allowlist
-    allowedApprovals: [
-      // { token, operator, maxAmount, allowAll?: false }
-    ],
-  },
-});
-
-const { forkBlock, ensoSim, scripterSim, otherAssetDeltas } =
-  await simulateOnFork(route, batch, value);
-
-assertEnsoSimulation({
-  routeHash,
-  batchHash,
-  chainId,
-  forkBlock,
-  enso: ensoSim,
-  scripter: scripterSim,
-  otherAssetDeltas,
-  minOutput: INDEPENDENT_QUOTE_MIN_OUT,
-  maxInput: amountIn,
-});
-
-await walletClient.writeContract({
-  address: DELEGATED_EOA,
-  abi: SEVEN_SEVEN_ZERO_TWO_CALLER_ABI,
-  functionName: "execute",
-  args: [batch.targets, batch.offsets, batch.calldatas, batch.msgValues],
-  value,
-});
-```
-
-Key behavior:
-- **Weiroll 1.4.1 decoding:** Translates `call`, `staticcall`, and `valuecall` commands into packed Scripter batches, expanding scalar fan-out (>3 consumers) via the identity precompile (`0x04`). Reviewed against Enso's mainnet Weiroll 1.4.1 deployment; `verifyEnsoCompatibility(publicClient)` checks that mainnet bytecode hash.
-- **Fail-closed translation:** Rejects self-calls targeting `caller`, `delegatecall`, runtime-sized return consumers, computed ETH values, state replacement, composite state indices, and permit/Permit2/protocol authorization selectors (`permit`, Permit2, `approveDelegation`, `authorizeOperator`, `setAuthorization`, `allow`).
-- **Policy enforcement:** Requires `maxEthSpend` (caps aggregate and outer ETH spend) and an independent `allowedTargets` allowlist; enforces cumulative approval bounds per `(token, operator)` (rejecting runtime-computed operators/amounts); bounds decoded transfer recipients (`transfer`, `transferFrom`, `transferAndCall`, ERC-777 `send`/`operatorSend`).
-- **Simulation gate:** `assertEnsoSimulation` binds `routeHash`, `batchHash`, `chainId`, same-block `forkBlock`, input/output deltas, and optional `otherAssetDeltas` before signing.
+Removing EIP-7702 delegation preserves account storage and does **not** cancel unused signatures. To invalidate a pending nonce, sign and submit an empty batch with that nonce. Advancing the nonce can make a pre-signed `nonce + 1` batch live, and pending cancellations can be raced (see [`SECURITY.md`](SECURITY.md)).
 
 ## CLI & Rust
 
@@ -251,7 +188,7 @@ Any other revert is the callee's revert data bubbled unchanged.
 
 ## Deployment & testing
 
-Deploy deterministically on any EVM chain with Arachnid's CREATE2 factory (`0x4e59b44847b379578588920cA78FbF26c0B4956C`):
+Deploy deterministically on any Cancun+ EVM chain (Prague for `SevenSevenZeroTwoCaller`) with Arachnid's CREATE2 factory (`0x4e59b44847b379578588920cA78FbF26c0B4956C`):
 
 ```bash
 # Dry run (add --broadcast and Foundry wallet flags to submit)
@@ -268,7 +205,7 @@ uv run script/check-memory-bounds.py                # Z3 memory-bound checks
 script/rehearse.sh                                  # Local mainnet-fork deployment & protocol rehearsal
 ```
 
-Rehearsal options: set `ETH_RPC_URL` / `FORK_BLOCK` for a pinned archive fork, `ENSO_API_KEY` (exported or in `.env`) to enable live Enso routes, `SKIP_ENSO_LIVE=1` to skip live Enso queries, or `SKIP_ENSO=1` to skip all Enso steps.
+Rehearsal options: set `ETH_RPC_URL` / `FORK_BLOCK` for a pinned archive fork, `ENSO_API_KEY` (exported or in `.env`) to run live Enso parity benchmarks, or `SKIP_ENSO=1` to skip Enso parity tests.
 
 ## Security & related
 

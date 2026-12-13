@@ -55,24 +55,25 @@ DEPLOY_7702=true script/deploy.sh "$FORK_LOCAL" --rpc-timeout 30 --sender "$FORK
 DEPLOY_7702=true script/deploy.sh "$FORK_LOCAL" --rpc-timeout 30 --sender "$FORK_SENDER" --unlocked --broadcast
 echo '[2/5] Running protocol and EIP-7702 rehearsal'
 bun js/test/mainnet.js "$FORK_LOCAL"
+ENSO_DELEGATE=$(bun -e 'import {ENSO_COMPATIBILITY} from "./js/test/enso-decoder.js"; process.stdout.write(ENSO_COMPATIBILITY.eip7702Implementation)')
 if [[ "${SKIP_ENSO:-}" == 1 ]]; then
-  echo '[3/5] SKIP Enso differential check (SKIP_ENSO=1)'
-elif [[ "$(cast code 0x0Aeb78D3f961b0394E4A3B94537b543e9E57Bab1 --rpc-url "$FORK_LOCAL")" == "0x" ]]; then
-  echo '[3/5] SKIP Enso differential check (Enso delegate not deployed at fork block)'
+  echo '[3/5] SKIP Enso parity tests (SKIP_ENSO=1)'
+  echo '[4/5] SKIP Enso live parity tests (SKIP_ENSO=1)'
+elif [[ "$(cast code "$ENSO_DELEGATE" --rpc-url "$FORK_LOCAL")" == "0x" ]]; then
+  echo '[3/5] SKIP Enso parity tests (Enso delegate not deployed at fork block)'
+  echo '[4/5] SKIP Enso live parity tests (Enso delegate not deployed at fork block)'
 else
-  echo '[3/5] Comparing Enso Weiroll and Scripter on the same command plan'
+  echo '[3/5] Comparing Enso Weiroll and Scripter on generated command plans'
   bun js/test/enso-differential.js "$FORK_LOCAL"
-fi
-if [[ "${SKIP_ENSO:-}" == 1 || "${SKIP_ENSO_LIVE:-}" == 1 ]]; then
-  echo '[4/5] SKIP Enso live route (skipped by env)'
-elif [[ -n "${ENSO_API_KEY:-}" ]]; then
-  echo '[4/5] Translating live Enso routes and comparing executors'
-  bun js/test/enso-mainnet.js "$FORK_LOCAL"
-elif [[ -f .env ]] && grep -qE '^(export[[:space:]]+)?ENSO_API_KEY=[^[:space:]"'"'"']|^(export[[:space:]]+)?ENSO_API_KEY=["'"'"'][^"'"'"']+["'"'"']' .env; then
-  echo '[4/5] Translating live Enso routes and comparing executors (credentials from .env)'
-  bun --env-file=.env js/test/enso-mainnet.js "$FORK_LOCAL"
-else
-  echo '[4/5] SKIP Enso live route (ENSO_API_KEY is neither exported nor present in .env)'
+  if [[ -n "${ENSO_API_KEY:-}" ]]; then
+    echo '[4/5] Running live Enso parity and gas benchmarks'
+    bun js/test/enso-mainnet.js "$FORK_LOCAL"
+  elif [[ -f .env ]] && grep -q '^ENSO_API_KEY=.' .env; then
+    echo '[4/5] Running live Enso parity and gas benchmarks (from .env)'
+    bun --env-file=.env js/test/enso-mainnet.js "$FORK_LOCAL"
+  else
+    echo '[4/5] SKIP Enso live parity tests (ENSO_API_KEY not set)'
+  fi
 fi
 # Use the upstream directly: nested forking through Anvil can serialize remote storage fetches.
 echo '[5/5] Running Solidity fork tests'

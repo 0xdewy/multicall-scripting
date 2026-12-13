@@ -8,9 +8,8 @@ import {
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import {
-    ENSO_COMPATIBILITY, assertEnsoSimulation, buildEnsoDelegateBatch,
-    inspectEnsoDelegateRoute, verifyEnsoCompatibility,
-} from "../enso.js";
+    ENSO_COMPATIBILITY, decodeEnsoDelegateRoute, verifyEnsoCompatibility,
+} from "./enso-decoder.js";
 
 const rpc = process.argv[2];
 if (!rpc) throw new Error("Usage: bun js/test/enso-differential.js ANVIL_FORK_RPC");
@@ -51,13 +50,7 @@ async function compareFanout(fanout) {
     const state = [word(amount), addressWord(account.address), "0x", addressWord(receiver)];
     const data = encodeFunctionData({abi: shortcutAbi, functionName: "executeShortcut", args: [zero, zero, commands, state]});
     const route = {tx: {from: account.address, to: account.address, data, value: amount.toString()}};
-    const inspected = inspectEnsoDelegateRoute(route, {caller: account.address});
-    const {batch, value, routeHash, batchHash} = buildEnsoDelegateBatch(route, {
-        caller: account.address,
-        policy: {
-            maxEthSpend: amount, allowedTargets: inspected.targets, expectedReceiver: receiver,
-        },
-    });
+    const {batch, value} = decodeEnsoDelegateRoute(route, {caller: account.address});
 
     const snapshot = await client.request({method: "evm_snapshot"});
     const before = await client.readContract({address: weth, abi: erc20, functionName: "balanceOf", args: [receiver]});
@@ -76,12 +69,8 @@ async function compareFanout(fanout) {
     })});
     assert.equal(scripterReceipt.status, "success");
     const scripterReceived = await client.readContract({address: weth, abi: erc20, functionName: "balanceOf", args: [receiver]}) - scripterBefore;
-    const forkBlock = Number(info.forkConfig.forkBlockNumber);
-    assertEnsoSimulation({routeHash, batchHash, chainId: 1, forkBlock,
-        enso: {routeHash, chainId: 1, forkBlock, inputDelta: amount, outputDelta: ensoReceived},
-        scripter: {routeHash, batchHash, chainId: 1, forkBlock, inputDelta: amount, outputDelta: scripterReceived},
-        minOutput: amount, maxInput: amount,
-    });
+    assert.equal(scripterReceived, ensoReceived, "Scripter output must match Enso VM");
+    assert.equal(scripterReceived, amount, "Scripter output must equal deposited amount");
     const delta = scripterReceipt.gasUsed - ensoReceipt.gasUsed;
     return {fanout, ensoGas: ensoReceipt.gasUsed, scripterGas: scripterReceipt.gasUsed, delta};
 }

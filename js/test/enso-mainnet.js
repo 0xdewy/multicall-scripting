@@ -7,9 +7,8 @@ import {
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import {
-    ENSO_COMPATIBILITY, assertEnsoSimulation, buildEnsoDelegateBatch,
-    inspectEnsoDelegateRoute, verifyEnsoCompatibility,
-} from "../enso.js";
+    ENSO_COMPATIBILITY, decodeEnsoDelegateRoute, verifyEnsoCompatibility,
+} from "./enso-decoder.js";
 import {ETH, LIVE_ENSO_CORPUS} from "./enso-corpus.js";
 
 const rpc = process.argv[2];
@@ -83,27 +82,14 @@ async function compare(label, outputToken, response, required) {
     const txBytes = (response.tx?.data?.length - 2) / 2;
     let translated;
     try {
-        const inspected = inspectEnsoDelegateRoute(response, {caller: account.address});
-        translated = buildEnsoDelegateBatch(response, {
-            caller: account.address,
-            // This rehearsal derives the policy from the response because exact differential
-            // simulation is its security oracle. Production callers use an independent registry.
-            policy: {
-                maxEthSpend: amountIn,
-                expectedReceiver: receiver,
-                allowedTargets: inspected.targets,
-                allowedApprovals: inspected.approvals.map(({token, operator, amount}) => ({
-                    token, operator, maxAmount: amount ?? 0n, allowAll: amount === null,
-                })),
-            },
-        });
+        translated = decodeEnsoDelegateRoute(response, {caller: account.address});
     } catch (error) {
         const message = `LIMIT ${label}: ${routeSteps} route steps; ${txBytes} tx bytes; ${error.message}`;
         if (required) throw new Error(message);
         console.log(message);
         return null;
     }
-    const {batch, value, commandCount, relayCount, routeHash, batchHash} = translated;
+    const {batch, value, commandCount, relayCount} = translated;
     const snapshot = await client.request({method: "evm_snapshot"});
     await client.request({method: "anvil_setCode", params: [account.address, `0xef0100${ENSO_EIP7702.slice(2)}`]});
     const ensoEthBefore = await client.getBalance({address: account.address});
@@ -139,18 +125,14 @@ async function compare(label, outputToken, response, required) {
     const received = await client.readContract({address: outputToken, abi: erc20, functionName: "balanceOf", args: [receiver]}) - scripterBefore;
     const scripterInput = scripterEthBefore - await client.getBalance({address: account.address})
         - receipt.gasUsed * receipt.effectiveGasPrice;
-    // Rehearsal-only fallback when the API omits minAmountOut; production callers must pass an
-    // independent quote's minOutput rather than trusting the route response.
     let minimum = 1n;
     if (response.minAmountOut !== undefined) {
         minimum = Array.isArray(response.minAmountOut) ? BigInt(response.minAmountOut[0]) : BigInt(response.minAmountOut);
     }
-    const forkBlock = Number(info.forkConfig.forkBlockNumber);
-    assertEnsoSimulation({routeHash, batchHash, chainId: 1, forkBlock,
-        enso: {routeHash, chainId: 1, forkBlock, inputDelta: ensoInput, outputDelta: ensoReceived},
-        scripter: {routeHash, batchHash, chainId: 1, forkBlock, inputDelta: scripterInput, outputDelta: received},
-        minOutput: minimum, maxInput: amountIn,
-    });
+    assert.equal(received, ensoReceived, `${label}: Scripter output must match Enso VM`);
+    assert.equal(scripterInput, ensoInput, `${label}: Scripter ETH spend must match Enso VM`);
+    assert.ok(received >= minimum, `${label}: output ${received} below minimum ${minimum}`);
+    assert.ok(scripterInput <= amountIn, `${label}: input ${scripterInput} above ${amountIn}`);
     const delta = receipt.gasUsed - ensoGas;
     const percent = Number(delta * 10_000n / ensoGas) / 100;
     console.log(`PASS ${label}: ${routeSteps} route steps; ${commandCount} calls (${relayCount} relays); ${txBytes} tx bytes; Enso VM ${ensoGas} gas; Scripter ${receipt.gasUsed} gas; ${delta} (${percent}%); output ${received}`);

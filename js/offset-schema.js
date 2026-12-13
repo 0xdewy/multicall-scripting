@@ -1,6 +1,6 @@
 // Generated from schema/offset-schema.json — run `bun run sync:schema`.
 export default {
-  "comment": "Canonical bit layouts for the 256-bit offset word. src/MulticallScripter.sol mirrors this by hand; js/encoding.js reads the generated mirror js/offset-schema.json (bun run sync:schema); rust/crates/codec/build.rs generates constants from it. Edit here first.",
+  "comment": "Canonical bit layouts for the 256-bit offset word. src/MulticallScripter.sol mirrors this by hand; js/encoding.js reads the generated mirror js/offset-schema.js (bun run sync:schema); rust/crates/codec/build.rs generates constants from it. Edit here first.",
   "version": 2,
   "field_size_bits": 256,
   "value_offset": 248,

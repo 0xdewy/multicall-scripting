@@ -116,21 +116,10 @@ Build: the optimizer was off; it is now on (via-IR), and the compilation target 
   the bare executor. A call can spend an existing balance; insufficient available ETH causes
   the call to fail. The delegate deliberately spends its EOA's balance. Amounts returned by
   callees are not automatically swept as refunds; scripts must dispose of those assets.
-- **Signature malleability** is irrelevant to replay (nonces), but a low-`s` check is not
-  enforced; do not use the signature bytes as an identifier.
+- **Signature malleability.** `SevenSevenZeroTwoCaller` enforces EIP-2 low-`s` and `v ∈ {27, 28}` in
+  `_recover`, and nonces prevent replay. Even so, do not use raw signature bytes as an identifier.
 - **The Rust builder** covers scalar chaining and one dynamic value per call. Nested references
   and element access are JS-only.
-- **External route builders remain untrusted input.** The Enso translator decodes Weiroll 1.4.1
-  `executeShortcut` commands into direct Scripter calls. It rejects self-calls targeting `caller`,
-  validates transaction shape, Weiroll bounds, aggregate and outer ETH spend (`maxEthSpend`),
-  cumulative decoded approvals (rejecting runtime-computed operators/amounts and permit/Permit2/
-  protocol authorization selectors), a required independent target allowlist, and decoded transfer
-  recipients. Static checks cannot prove that arbitrary calldata expresses the intended route, and
-  a translated static return accepts extra trailing return bytes that Enso's VM rejects.
-  Fork-simulate both executions at the same `forkBlock` and `chainId`, check input/output and other
-  account asset deltas, and bind the result to both `routeHash` and `batchHash` via
-  `assertEnsoSimulation` before signing. Cross-chain completion remains outside source-chain
-  atomicity.
 
 ## Release validation — 2026-09-05
 
@@ -220,18 +209,18 @@ access (26,490 → 26,495 at zero; 6,590 → 6,595 with initialized, warm nonce 
 intentional delegate hardening cost; write-executor gas did not increase.
 These are workload-specific receipts and measurements, not universal gas estimates.
 
-| Contract | CREATE2 address checked on the fork |
+| Contract | CREATE2 address (current build) |
 |---|---|
 | `MulticallScripter` | `0xe9Ac863E40A25d460299Bc1c514fd798020574cc` |
-| `MulticallScripterReadOnly` | `0xdf9e2601030184F463DB25D57be30cE1E035cEF8` |
-| `SevenSevenZeroTwoCaller` | `0x1D0E0C2bAd56212c16c2a64dB2A6cF2A7e20c03B` |
+| `MulticallScripterReadOnly` | `0x0105F6209bdc448c8F7922bfD3c19aD78D1AeE2A` |
+| `SevenSevenZeroTwoCaller` | `0x7cD2FbaA912D914C0fCfb0b4d0b6cC6AbB360f2A` |
 
-Runtime code hashes for this tested build:
+Runtime code hashes for the current build:
 
 ```text
 MulticallScripter: 0xaae6b023e1b63db280bf39a5caf8393a7c5c641f22deea06f3d617ec92ca44d3
-MulticallScripterReadOnly: 0xc69d894479aeddc65682897328b79041d583c41ca6477a52b1b26a89225e6940
-SevenSevenZeroTwoCaller: 0x3b4eb5a03f2bbcdf18d564848190b265dd59d8411f5431e7beaabbcfa60ff665
+MulticallScripterReadOnly: 0xb113795f6d4280b57260cbc5a24b276db4de58096717abe67ff77197d4d4a9b9
+SevenSevenZeroTwoCaller: 0x297fb5017d88d384f8e0d89cc05fb08f3a5c069eed55c783caf739de1e89c336
 ```
 
 ### Compiler review and remaining release work
