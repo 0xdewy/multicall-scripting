@@ -121,12 +121,13 @@ Build: the optimizer was off; it is now on (via-IR), and the compilation target 
 - **The Rust builder** covers scalar chaining and one dynamic value per call. Nested references
   and element access are JS-only.
 - **External route builders remain untrusted input.** The Enso translator decodes Weiroll 1.4.1
-  `executeShortcut` commands into direct Scripter calls. It validates transaction shape, caller
-  context, Weiroll bounds, aggregate and outer ETH spend (`maxEthSpend`), decoded approvals
-  (rejecting runtime-computed operators/amounts and permit selectors), optional target allowlists,
-  and decoded transfer recipients. Static checks cannot prove that arbitrary calldata expresses the
-  intended route, and a translated static return accepts extra trailing return bytes that Enso's VM
-  rejects. Fork-simulate both executions at the same `forkBlock`, check input/output and other
+  `executeShortcut` commands into direct Scripter calls. It rejects self-calls targeting `caller`,
+  validates transaction shape, Weiroll bounds, aggregate and outer ETH spend (`maxEthSpend`),
+  cumulative decoded approvals (rejecting runtime-computed operators/amounts and permit/Permit2/
+  protocol authorization selectors), a required independent target allowlist, and decoded transfer
+  recipients. Static checks cannot prove that arbitrary calldata expresses the intended route, and
+  a translated static return accepts extra trailing return bytes that Enso's VM rejects.
+  Fork-simulate both executions at the same `forkBlock` and `chainId`, check input/output and other
   account asset deltas, and bind the result to both `routeHash` and `batchHash` via
   `assertEnsoSimulation` before signing. Cross-chain completion remains outside source-chain
   atomicity.

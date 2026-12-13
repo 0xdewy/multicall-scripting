@@ -96,6 +96,8 @@ const results = await publicClient.readContract({
 const quote = decodeAbiParameters([{ type: "uint256" }], results[1])[0];
 ```
 
+Targets see the reader as `msg.sender` (not the write executor or a delegated EOA), so pass explicit account arguments when reads depend on caller identity.
+
 ## EIP-7702 (`SevenSevenZeroTwoCaller`)
 
 Delegate an EOA to `SevenSevenZeroTwoCaller` to run batches with the EOA as `msg.sender`, using its own ETH balance and token allowances:
@@ -137,7 +139,7 @@ const { batch, value, routeHash, batchHash } = buildEnsoDelegateBatch(route, {
   policy: {
     maxEthSpend: amountIn,
     expectedReceiver: RECEIVER,
-    allowedTargets: APPROVED_PROTOCOL_TARGETS, // optional allowlist
+    allowedTargets: APPROVED_PROTOCOL_TARGETS, // required independent allowlist
     allowedApprovals: [
       // { token, operator, maxAmount, allowAll?: false }
     ],
@@ -169,17 +171,17 @@ await walletClient.writeContract({
 ```
 
 Key behavior:
-- **Chain-agnostic decoding:** Translates `call`, `staticcall`, and `valuecall` Weiroll commands on any EVM chain. Expands scalar fan-out beyond 3 consumers using the identity precompile (`0x04`).
-- **Fail-closed translation:** Rejects `delegatecall`, runtime-sized return consumers, computed ETH values, state replacement, composite state indices, and permit/Permit2 selectors.
-- **Policy enforcement:** Caps aggregate and outer ETH spend (`maxEthSpend`), bounds decoded ERC-20/ERC-721 approvals (rejecting runtime-computed operators or amounts), validates optional target allowlists, and bounds decoded transfer recipients.
-- **Simulation gate:** `assertEnsoSimulation` binds `routeHash`, `batchHash`, same-block `forkBlock`, input/output deltas, and optional `otherAssetDeltas` before signing.
+- **Weiroll 1.4.1 decoding:** Translates `call`, `staticcall`, and `valuecall` commands into packed Scripter batches, expanding scalar fan-out (>3 consumers) via the identity precompile (`0x04`). Reviewed against Enso's mainnet Weiroll 1.4.1 deployment; `verifyEnsoCompatibility(publicClient)` checks that mainnet bytecode hash.
+- **Fail-closed translation:** Rejects self-calls targeting `caller`, `delegatecall`, runtime-sized return consumers, computed ETH values, state replacement, composite state indices, and permit/Permit2/protocol authorization selectors (`permit`, Permit2, `approveDelegation`, `authorizeOperator`, `setAuthorization`, `allow`).
+- **Policy enforcement:** Requires `maxEthSpend` (caps aggregate and outer ETH spend) and an independent `allowedTargets` allowlist; enforces cumulative approval bounds per `(token, operator)` (rejecting runtime-computed operators/amounts); bounds decoded transfer recipients (`transfer`, `transferFrom`, `transferAndCall`, ERC-777 `send`/`operatorSend`).
+- **Simulation gate:** `assertEnsoSimulation` binds `routeHash`, `batchHash`, `chainId`, same-block `forkBlock`, input/output deltas, and optional `otherAssetDeltas` before signing.
 
 ## CLI & Rust
 
 Both `js/cli.js` (`tx-builder`) and `rust/crates/cli` (`tx-builder-rs`) accept a JSON array of calls and output `{ targets, offsets, calldatas, msgValues }`:
 
 ```bash
-bun js/cli.js '[{"abiPath":"out/ERC20.sol/ERC20.json","target":"0x...","functionName":"balanceOf","args":["0x..."],"value":"0"}]'
+bun js/cli.js '[{"abiPath":"path/to/ERC20.json","target":"0x...","functionName":"balanceOf","args":["0x..."],"value":"0"}]'
 ```
 
 Quote integers larger than `Number.MAX_SAFE_INTEGER` (`9007199254740991`); both CLIs reject unsafe JSON numbers. For overloaded functions, supply an ABI containing only the intended overload.
@@ -194,6 +196,8 @@ Quote integers larger than `Number.MAX_SAFE_INTEGER` (`9007199254740991`); both 
 4. Bubbles any callee revert unchanged, and refunds unspent `msg.value` to the caller at the end.
 
 Memory targets are byte offsets relative to the start of the **next** call's calldata. Builders automatically add the frame sizes of intermediate calls.
+
+> **v2 ABI note:** `execute` takes a single packed `bytes` buffer (`calldatas`) instead of `bytes[]`, `SevenSevenZeroTwoCaller` uses EIP-712 domain version `3` with an ERC-7201 namespaced nonce, and Rust's `decode_partial_return` returns `Result`. Rebuild saved batches and signatures from v1.
 
 ### Offset word layouts
 
@@ -263,6 +267,8 @@ cd rust && cargo test && cargo clippy --all-targets -- -D warnings
 uv run script/check-memory-bounds.py                # Z3 memory-bound checks
 script/rehearse.sh                                  # Local mainnet-fork deployment & protocol rehearsal
 ```
+
+Rehearsal options: set `ETH_RPC_URL` / `FORK_BLOCK` for a pinned archive fork, `ENSO_API_KEY` (exported or in `.env`) to enable live Enso routes, `SKIP_ENSO_LIVE=1` to skip live Enso queries, or `SKIP_ENSO=1` to skip all Enso steps.
 
 ## Security & related
 

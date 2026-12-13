@@ -83,18 +83,14 @@ async function compare(label, outputToken, response, required) {
     const txBytes = (response.tx?.data?.length - 2) / 2;
     let translated;
     try {
-        const inspected = inspectEnsoDelegateRoute(response, {
-            caller: account.address, routingStrategy: "delegate", chainId: 1,
-        });
+        const inspected = inspectEnsoDelegateRoute(response, {caller: account.address});
         translated = buildEnsoDelegateBatch(response, {
-            caller: account.address, routingStrategy: "delegate", chainId: 1,
+            caller: account.address,
             // This rehearsal derives the policy from the response because exact differential
             // simulation is its security oracle. Production callers use an independent registry.
             policy: {
                 maxEthSpend: amountIn,
                 expectedReceiver: receiver,
-                expectedInputToken: ETH,
-                expectedOutputToken: outputToken,
                 allowedTargets: inspected.targets,
                 allowedApprovals: inspected.approvals.map(({token, operator, amount}) => ({
                     token, operator, maxAmount: amount ?? 0n, allowAll: amount === null,
@@ -151,8 +147,8 @@ async function compare(label, outputToken, response, required) {
     }
     const forkBlock = Number(info.forkConfig.forkBlockNumber);
     assertEnsoSimulation({routeHash, batchHash, chainId: 1, forkBlock,
-        enso: {routeHash, forkBlock, inputDelta: ensoInput, outputDelta: ensoReceived},
-        scripter: {routeHash, batchHash, forkBlock, inputDelta: scripterInput, outputDelta: received},
+        enso: {routeHash, chainId: 1, forkBlock, inputDelta: ensoInput, outputDelta: ensoReceived},
+        scripter: {routeHash, batchHash, chainId: 1, forkBlock, inputDelta: scripterInput, outputDelta: received},
         minOutput: minimum, maxInput: amountIn,
     });
     const delta = receipt.gasUsed - ensoGas;
