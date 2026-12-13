@@ -105,17 +105,21 @@ Delegate an EOA to `SevenSevenZeroTwoCaller` to run batches with the EOA as `msg
 - **`execute(targets, offsets, calldatas, values)`** — callable only by the EOA itself (`msg.sender == address(this)`).
 - **`executeWithSignature(targets, offsets, calldatas, values, deadline, signature)`** — callable by any relayer with an EIP-712 signature from the EOA.
 
+- **`invalidateNonces(newNonce)`** — callable only by the EOA itself; advances the nonce to cancel unused signatures below `newNonce`, including future-nonce ones.
+- **ERC-1271 & receiver hooks:** `isValidSignature(hash, signature)` validates the EOA's own signatures (65-byte and EIP-2098 64-byte) for Permit2/Seaport compatibility; `fallback` handles `onERC721Received`, `onERC1155Received`, and `onERC1155BatchReceived`, advertised via ERC-165 `supportsInterface`.
+
 Signature details:
 - **Domain:** `{ name: "MulticallScripter7702", version: "3", chainId, verifyingContract: <EOA> }`
 - **Type:** `Execute(bytes32 batchHash,uint256 nonce,uint256 deadline)` where `batchHash = keccak256(abi.encode(targets, offsets, calldatas, values))`
-- **Helpers:** `hashExecute(...)` returns the digest to sign; `nonce()` returns the next nonce.
+- **Formats & helpers:** Accepts 65-byte and EIP-2098 64-byte low-`s` signatures; `hashExecute(...)` returns the digest to sign; `nonce()` returns the next nonce.
 - **Storage:** One ERC-7201 namespaced slot (`multicall-scripting.7702.nonce`). No owners, entry points, or admin functions.
 
-Removing EIP-7702 delegation preserves account storage and does **not** cancel unused signatures. To invalidate a pending nonce, sign and submit an empty batch with that nonce. Advancing the nonce can make a pre-signed `nonce + 1` batch live, and pending cancellations can be raced (see [`SECURITY.md`](SECURITY.md)).
+Removing EIP-7702 delegation preserves account storage and does **not** cancel unused signatures. To cancel pending signatures, call `invalidateNonces` from the EOA (or sign and submit an empty batch with the current nonce). Pending cancellations can be raced until confirmed (see [`SECURITY.md`](SECURITY.md)).
 
 ## CLI & Rust
 
 Both `js/cli.js` (`tx-builder`) and `rust/crates/cli` (`tx-builder-rs`) accept a JSON array of calls and output `{ targets, offsets, calldatas, msgValues }`:
+>>>>>>> origin/release/multicall-hardening
 
 ```bash
 bun js/cli.js '[{"abiPath":"path/to/ERC20.json","target":"0x...","functionName":"balanceOf","args":["0x..."],"value":"0"}]'
@@ -172,9 +176,10 @@ Canonical definition: [`schema/offset-schema.json`](schema/offset-schema.json).
 | `InsufficientReturnData()` | `0xcbce8a22` | Callee returned fewer bytes than required |
 | `RefundFailed()` | `0xf0c49d44` | Caller rejected unspent `msg.value` refund |
 | `EthNotAccepted()` | `0x60f8f321` | ETH sent directly to `MulticallScripter` outside `execute` |
-| `Unauthorized()` | `0x82b42900` | `SevenSevenZeroTwoCaller.execute` called by a non-self address |
+| `Unauthorized()` | `0x82b42900` | `SevenSevenZeroTwoCaller.execute` or `invalidateNonces` called by a non-self address |
 | `SignatureExpired()` | `0x0819bdcd` | `executeWithSignature` called after `deadline` |
 | `InvalidSignature()` | `0x8baa579f` | Invalid EIP-712 signature, wrong nonce/chain/EOA, or high-`s` |
+| `InvalidNonce()` | `0x756688fe` | `invalidateNonces(newNonce)` called with `newNonce <= nonce()` |
 
 Any other revert is the callee's revert data bubbled unchanged.
 
@@ -182,7 +187,7 @@ Any other revert is the callee's revert data bubbled unchanged.
 
 - **Shared executor is permissionless.** Never approve `MulticallScripter` to spend your tokens, and never leave residual tokens, ETH, or allowances in it at the end of a batch. Use `SevenSevenZeroTwoCaller` (EIP-7702) when spending an EOA's own balances or approvals.
 - **False booleans do not revert.** The executor only checks EVM call success; it does not decode ERC-20 boolean returns.
-- **Up to 3 return slices per call.** Read a value twice (or relay via `0x04`) if more than 3 consumers need it.
+- **Up to 3 return slices per call.** Contiguous slices are merged into one, and a single slice at offset 0 uses the cheaper regular layout. Read a value twice (or relay via `0x04`) if more than 3 non-contiguous slices are needed.
 - **One dynamic value per return, no arrays of dynamic elements.** Positions that depend on runtime lengths of earlier dynamic outputs are rejected.
 - **EVM version:** Requires Cancun or later (`mcopy`); `SevenSevenZeroTwoCaller` requires Prague (EIP-7702).
 
