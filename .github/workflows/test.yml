@@ -7,6 +7,11 @@ on:
         description: Ethereum block for the release rehearsal (empty uses current)
         required: false
         type: string
+      skip_enso:
+        description: Skip Enso parity/live rehearsal steps (useful for historical fork blocks)
+        required: false
+        type: boolean
+        default: false
   push:
     branches: [master]
   pull_request:
@@ -76,5 +81,6 @@ jobs:
           FOUNDRY_INVARIANT_DEPTH: 512
       - run: script/rehearse.sh
         env:
-          # Optional. When configured, rehearse.sh runs the versioned live Enso route matrix.
+          # Optional. When configured, rehearse.sh runs the versioned live Enso parity matrix.
           ENSO_API_KEY: ${{ secrets.ENSO_API_KEY }}
+          SKIP_ENSO: ${{ inputs.skip_enso && '1' || '' }}
