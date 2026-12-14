@@ -412,7 +412,9 @@ export class TransactionBuilder {
         // sole struct output: positional array that also answers to field names
         const positional = Object.values(only);
         for (const key of Object.keys(only)) {
-            Object.defineProperty(positional, key, { get: () => only[key], enumerable: false });
+            if (!Object.hasOwn(positional, key)) {
+                Object.defineProperty(positional, key, { get: () => only[key], enumerable: false });
+            }
         }
         return positional;
     }

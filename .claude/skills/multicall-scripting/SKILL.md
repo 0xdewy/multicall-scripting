@@ -89,9 +89,10 @@ revert or make the consumer read adjacent arguments; it is not a safe truncation
 | `0x3b1a9b29` | `InvalidValueIndex()` | `msgValues` array does not match the offsets (rebuild, do not edit arrays by hand) |
 | `0xf0c49d44` | `RefundFailed()` | the caller is a contract without `receive()` and overpaid `msg.value` |
 | `0x60f8f321` | `EthNotAccepted()` | ETH sent directly to the executor; use `msgValue` on a call instead |
-| `0x82b42900` | `Unauthorized()` | 7702 `execute()` called by an address other than the EOA itself |
+| `0x82b42900` | `Unauthorized()` | 7702 `execute()` or `invalidateNonces()` called by an address other than the EOA itself |
 | `0x0819bdcd` | `SignatureExpired()` | 7702 `executeWithSignature()` called past `deadline` |
 | `0x8baa579f` | `InvalidSignature()` | bad 7702 signature, wrong nonce/chain/EOA, or malleable high-`s` |
+| `0x756688fe` | `InvalidNonce()` | `invalidateNonces(newNonce)` called with `newNonce <= nonce()` |
 | anything else | callee revert | bubbled unchanged; decode with the callee's ABI |
 
 The batch is atomic: a failing call reverts everything, including earlier transfers.
@@ -120,7 +121,7 @@ the EOA to `SevenSevenZeroTwoCaller` and either:
   `MulticallScripter7702`/`3`, verifying contract = the EOA) and let a relayer call
   `executeWithSignature(..., deadline, signature)`.
 
-The delegate has no other functions. `values` are paid from the EOA's balance.
+It also supports `invalidateNonces(newNonce)` (self-call only), ERC-1271 `isValidSignature` (65-byte and EIP-2098 64-byte), and ERC-721/1155 receiver hooks. `values` are paid from the EOA's balance.
 
 ## CLI
 

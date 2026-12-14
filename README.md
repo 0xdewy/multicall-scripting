@@ -119,7 +119,6 @@ Removing EIP-7702 delegation preserves account storage and does **not** cancel u
 ## CLI & Rust
 
 Both `js/cli.js` (`tx-builder`) and `rust/crates/cli` (`tx-builder-rs`) accept a JSON array of calls and output `{ targets, offsets, calldatas, msgValues }`:
->>>>>>> origin/release/multicall-hardening
 
 ```bash
 bun js/cli.js '[{"abiPath":"path/to/ERC20.json","target":"0x...","functionName":"balanceOf","args":["0x..."],"value":"0"}]'
