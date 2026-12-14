@@ -26,13 +26,16 @@ const pad32 = (n) => Math.ceil(n / WORD) * WORD;
 // bytes a call occupies in the executor's calldata region: [length word][data padded to 32]
 const regionSize = (calldataHex) => WORD + pad32((calldataHex.length - 2) / 2);
 
-function uint256(value, label) {
+function parseInteger(value, errorMessage) {
     if (!["bigint", "string", "number"].includes(typeof value)
-        || (typeof value === "string" && value.trim() === "")) throw new Error(`${label} must fit uint256`);
+        || (typeof value === "string" && value.trim() === "")) throw new Error(errorMessage);
     if (typeof value === "number" && !Number.isSafeInteger(value)) throw new Error("Use BigInt or a string for large integers");
-    let parsed;
-    try { parsed = BigInt(value); }
-    catch { throw new Error(`${label} must fit uint256`); }
+    try { return BigInt(value); }
+    catch { throw new Error(errorMessage); }
+}
+
+function uint256(value, label) {
+    const parsed = parseInteger(value, `${label} must fit uint256`);
     if (parsed < 0n || parsed >= (1n << 256n)) throw new Error(`${label} must fit uint256`);
     return parsed;
 }
@@ -270,12 +273,7 @@ function prepare(value, param) {
         return Array.isArray(value) ? entries.map(([, v]) => v) : Object.fromEntries(entries);
     }
     if (/^u?int\d*$/.test(param.type)) {
-        if (!["bigint", "string", "number"].includes(typeof value)
-            || (typeof value === "string" && value.trim() === "")) {
-            throw new Error(`Expected an integer for ${param.type}`);
-        }
-        if (typeof value === "number" && !Number.isSafeInteger(value)) throw new Error("Use BigInt or a string for large integers");
-        return BigInt(value);
+        return parseInteger(value, `Expected an integer for ${param.type}`);
     }
     if (param.type.startsWith("bytes") && (typeof value !== "string" || !value.startsWith("0x"))) {
         throw new Error(`Bytes arguments must be hex strings: ${value}`);
@@ -409,14 +407,16 @@ export class TransactionBuilder {
         if (fn.outputs.length !== 1) return outputs;
         const only = outputs[0];
         if (only instanceof Descriptor || Array.isArray(only)) return only;
-        // sole struct output: positional array that also answers to field names
-        const positional = Object.values(only);
-        for (const key of Object.keys(only)) {
-            if (!Object.hasOwn(positional, key)) {
-                Object.defineProperty(positional, key, { get: () => only[key], enumerable: false });
+        // sole struct output: answers to field names, positional indices, and array destructuring
+        const result = { ...only };
+        const values = Object.values(only);
+        values.forEach((value, i) => {
+            if (!Object.hasOwn(result, String(i))) {
+                Object.defineProperty(result, i, { value, enumerable: false });
             }
-        }
-        return positional;
+        });
+        Object.defineProperty(result, Symbol.iterator, { value: () => values[Symbol.iterator](), enumerable: false });
+        return result;
     }
 
     /** The four inputs for MulticallScripter.execute(targets, offsets, calldatas, msgValues). */

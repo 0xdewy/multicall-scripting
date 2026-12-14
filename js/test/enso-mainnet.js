@@ -91,28 +91,37 @@ async function compare(label, outputToken, response, required) {
     }
     const {batch, value, commandCount, relayCount} = translated;
     const snapshot = await client.request({method: "evm_snapshot"});
-    await client.request({method: "anvil_setCode", params: [account.address, `0xef0100${ENSO_EIP7702.slice(2)}`]});
-    const ensoEthBefore = await client.getBalance({address: account.address});
-    const before = await client.readContract({address: outputToken, abi: erc20, functionName: "balanceOf", args: [receiver]});
     let ensoGas = 0n;
-    let ensoFees = 0n;
-    for (const tx of (response.preTransactions ?? []).map(entry => entry.tx)) {
-        const receipt = await client.waitForTransactionReceipt({hash: await wallet.sendTransaction({
-            to: tx.to, data: tx.data, value: BigInt(tx.value ?? 0), gas: 20_000_000n, chain: null,
+    let ensoReceived;
+    let ensoInput;
+    try {
+        await client.request({method: "anvil_setCode", params: [account.address, `0xef0100${ENSO_EIP7702.slice(2)}`]});
+        const ensoEthBefore = await client.getBalance({address: account.address});
+        const before = await client.readContract({address: outputToken, abi: erc20, functionName: "balanceOf", args: [receiver]});
+        let ensoFees = 0n;
+        for (const tx of (response.preTransactions ?? []).map(entry => entry.tx)) {
+            const receipt = await client.waitForTransactionReceipt({hash: await wallet.sendTransaction({
+                to: tx.to, data: tx.data, value: BigInt(tx.value ?? 0), gas: 20_000_000n, chain: null,
+            })});
+            assert.equal(receipt.status, "success");
+            ensoGas += receipt.gasUsed;
+            ensoFees += receipt.gasUsed * receipt.effectiveGasPrice;
+        }
+        const ensoReceipt = await client.waitForTransactionReceipt({hash: await wallet.sendTransaction({
+            to: account.address, data: response.tx.data, value: BigInt(response.tx.value ?? 0), gas: 20_000_000n, chain: null,
         })});
-        assert.equal(receipt.status, "success");
-        ensoGas += receipt.gasUsed;
-        ensoFees += receipt.gasUsed * receipt.effectiveGasPrice;
+        assert.equal(ensoReceipt.status, "success");
+        ensoGas += ensoReceipt.gasUsed;
+        ensoFees += ensoReceipt.gasUsed * ensoReceipt.effectiveGasPrice;
+        ensoReceived = await client.readContract({address: outputToken, abi: erc20, functionName: "balanceOf", args: [receiver]}) - before;
+        ensoInput = ensoEthBefore - await client.getBalance({address: account.address}) - ensoFees;
+    } catch (error) {
+        if (required) throw error;
+        console.log(`SKIP ${label} (Enso execution): ${error.message}`);
+        return null;
+    } finally {
+        assert.equal(await client.request({method: "evm_revert", params: [snapshot]}), true);
     }
-    const ensoReceipt = await client.waitForTransactionReceipt({hash: await wallet.sendTransaction({
-        to: account.address, data: response.tx.data, value: BigInt(response.tx.value ?? 0), gas: 20_000_000n, chain: null,
-    })});
-    assert.equal(ensoReceipt.status, "success");
-    ensoGas += ensoReceipt.gasUsed;
-    ensoFees += ensoReceipt.gasUsed * ensoReceipt.effectiveGasPrice;
-    const ensoReceived = await client.readContract({address: outputToken, abi: erc20, functionName: "balanceOf", args: [receiver]}) - before;
-    const ensoInput = ensoEthBefore - await client.getBalance({address: account.address}) - ensoFees;
-    assert.equal(await client.request({method: "evm_revert", params: [snapshot]}), true);
 
     const scripterBefore = await client.readContract({address: outputToken, abi: erc20, functionName: "balanceOf", args: [receiver]});
     const scripterEthBefore = await client.getBalance({address: account.address});
@@ -141,17 +150,19 @@ async function compare(label, outputToken, response, required) {
 
 const results = [];
 for (const testCase of LIVE_ENSO_CORPUS) {
+    const output = testCase.path.at(-1);
+    let response;
     try {
-        const output = testCase.path.at(-1);
-        const response = testCase.kind === "route"
+        response = testCase.kind === "route"
             ? await route(testCase.label, output)
             : await bundle(testCase.label, testCase.path);
-        const result = await compare(testCase.label, output, response, testCase.required ?? false);
-        if (result) results.push(result);
     } catch (error) {
         if (testCase.required) throw error;
         console.log(`SKIP ${testCase.label}: ${error.message}`);
+        continue;
     }
+    const result = await compare(testCase.label, output, response, testCase.required ?? false);
+    if (result) results.push(result);
 }
 assert.ok(results.length > 0, "no Enso route was translated and executed");
 const largest = results.reduce((a, b) => b.commandCount > a.commandCount ? b : a);

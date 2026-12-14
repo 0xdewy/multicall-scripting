@@ -290,16 +290,24 @@ test("references from another builder cannot silently bind to the same call inde
     expect(a.build().targets.length).toBe(2);
 });
 
-test("sole struct output with a field named length or unnamed components does not throw", () => {
+test("sole struct output with a field named length or unnamed components preserves field access", () => {
     const abi = [
         fn("getRange", [], [{ name: "r", type: "tuple", components: [u("start"), u("length")] }]),
+        fn("takeUint", [u("n")], []),
         fn("getUnnamed", [], [{ name: "", type: "tuple", components: [u(""), u("")] }]),
     ];
     const b = new TransactionBuilder();
     const range = b.addCall(abi, T, "getRange", []);
     expect(range.start.offset).toBe(0);
-    expect(range[1].offset).toBe(32);
-    expect(range.length).toBe(2);
+    expect(range.length.offset).toBe(32);
+    expect(range[1]).toBe(range.length);
+    const [s, l] = range;
+    expect(s).toBe(range.start);
+    expect(l).toBe(range.length);
+    b.addCall(abi, T, "takeUint", [range.length]);
+    const built = b.build();
+    expect(decodePartialReturn(built.offsets[0]).returnOffsets).toEqual([32]);
     const unnamed = b.addCall(abi, T, "getUnnamed", []);
     expect(Object.keys(unnamed)).toEqual(["0", "1"]);
+    expect([...unnamed]).toEqual([unnamed[0], unnamed[1]]);
 });

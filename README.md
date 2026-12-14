@@ -195,7 +195,7 @@ Any other revert is the callee's revert data bubbled unchanged.
 Deploy deterministically on any Cancun+ EVM chain (Prague for `SevenSevenZeroTwoCaller`) with Arachnid's CREATE2 factory (`0x4e59b44847b379578588920cA78FbF26c0B4956C`):
 
 ```bash
-# Dry run (add --broadcast and Foundry wallet flags to submit)
+# Dry run (add EXPECTED_CHAIN_ID=<id> --broadcast and Foundry wallet flags to submit)
 DEPLOY_7702=true script/deploy.sh https://your-rpc --sender YOUR_ADDRESS
 ```
 

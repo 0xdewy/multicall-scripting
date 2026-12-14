@@ -50,9 +50,9 @@ fi
 printf 'Mainnet fork block: %s; local chain: 31337; RPC: %s\n' "$FORK_BLOCK" "$FORK_LOCAL"
 # Broadcast only to the Anvil process created above. No mainnet signer or private key is loaded.
 echo '[1/5] Deploying and checking release bytecode'
-DEPLOY_7702=true script/deploy.sh "$FORK_LOCAL" --rpc-timeout 30 --sender "$FORK_SENDER" --unlocked --broadcast
+DEPLOY_7702=true EXPECTED_CHAIN_ID=31337 script/deploy.sh "$FORK_LOCAL" --rpc-timeout 30 --sender "$FORK_SENDER" --unlocked --broadcast
 # Idempotence: the second run must accept the existing exact bytecode and send no deployments.
-DEPLOY_7702=true script/deploy.sh "$FORK_LOCAL" --rpc-timeout 30 --sender "$FORK_SENDER" --unlocked --broadcast
+DEPLOY_7702=true EXPECTED_CHAIN_ID=31337 script/deploy.sh "$FORK_LOCAL" --rpc-timeout 30 --sender "$FORK_SENDER" --unlocked --broadcast
 echo '[2/5] Running protocol and EIP-7702 rehearsal'
 bun js/test/mainnet.js "$FORK_LOCAL"
 ENSO_DELEGATE=$(bun -e 'import {ENSO_COMPATIBILITY} from "./js/test/enso-decoder.js"; process.stdout.write(ENSO_COMPATIBILITY.eip7702Implementation)')
