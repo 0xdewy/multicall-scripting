@@ -1,6 +1,6 @@
 //! Offset encoding/decoding for multicall-scripting.
 //!
-//! Direct port of `js/encoding.js`. All constants and the bit layout are generated at build time
+//! Direct port of `js/encoding.js`. Flags and top-level constants are generated at build time
 //! from `schema/offset-schema.json` (the canonical source of truth shared with the Solidity and
 //! JavaScript layers) — see `build.rs`. `src/MulticallScripter.sol` must mirror these definitions
 //! exactly.

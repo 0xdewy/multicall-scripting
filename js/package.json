@@ -11,7 +11,7 @@
   "files": [
     "index.js",
     "encoding.js",
-    "offset-schema.json",
+    "offset-schema.js",
     "abi.js",
     "cli.js"
   ],

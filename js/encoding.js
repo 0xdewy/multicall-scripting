@@ -1,8 +1,8 @@
-// Offset-word encoding/decoding for the JS layer. Every constant and bit position comes from
-// offset-schema.json (a generated mirror of schema/offset-schema.json — run `bun run sync:schema`).
+// Offset-word encoding/decoding for the JS layer. Flags and top-level constants come from
+// offset-schema.js (generated from schema/offset-schema.json — run `bun run sync:schema`).
 // src/MulticallScripter.sol and rust/crates/codec must agree with this file bit for bit.
 
-import schema from "./offset-schema.json";
+import schema from "./offset-schema.js";
 
 const flag = (name) => BigInt(schema.flags[name].value);
 
@@ -120,9 +120,10 @@ export function decodeCalltype(offset) {
 }
 
 export function decodeValueIndex(offset, flag_) {
-    offset = offsetWord(offset);
-    if (flag_ !== Number(CALL_FLAG) && flag_ !== Number(CALL_PARTIAL_RETURN_FLAG)) return 0;
-    return Number((offsetWord(offset) >> 240n) & UINT8_MAX);
+    const word = offsetWord(offset);
+    const f = Number(flag_);
+    if (f !== Number(CALL_FLAG) && f !== Number(CALL_PARTIAL_RETURN_FLAG)) return 0;
+    return Number((word >> 240n) & UINT8_MAX);
 }
 
 export function decodeMemTarget(offset) {
@@ -152,8 +153,9 @@ export function decodePartialReturn(offset) {
 
 /** Validate the word width, calltype and partial count (batch-dependent bounds need execution). */
 export function validateOffset(offset) {
-    const calltype = decodeCalltype(offset);
+    const word = offsetWord(offset);
+    const calltype = Number(word >> VALUE_OFFSET);
     if (!KNOWN_FLAGS.has(calltype)) throw new Error(`Unknown calltype: 0x${calltype.toString(16)}`);
     if ((calltype === Number(STATIC_CALL_PARTIAL_RETURN_FLAG) || calltype === Number(CALL_PARTIAL_RETURN_FLAG))
-        && (offsetWord(offset) & UINT8_MAX) > BigInt(PARTIAL_RETURN_VARS)) throw new Error("invalid number of params");
+        && (word & UINT8_MAX) > BigInt(PARTIAL_RETURN_VARS)) throw new Error("invalid number of params");
 }

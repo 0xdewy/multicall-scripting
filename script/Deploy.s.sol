@@ -6,14 +6,14 @@ import {MulticallScripter} from "../src/MulticallScripter.sol";
 import {MulticallScripterReadOnly} from "../src/MulticallScripterReadOnly.sol";
 import {SevenSevenZeroTwoCaller} from "../src/7702Caller.sol";
 
-/// @dev Ethereum deployment and local fork rehearsal. Wallet selection is left to forge's CLI.
+/// @dev Deterministic CREATE2 deployment on any Cancun+ EVM chain with the Arachnid factory.
+/// SevenSevenZeroTwoCaller requires Prague (EIP-7702) for EOA delegation.
 /// Re-running checks existing runtime bytecode rather than failing on CREATE2 collisions.
 contract Deploy is Script {
     bytes32 public constant SALT = bytes32(uint256(0x4d756c746963616c6c5363726970746572));
     address public constant FACTORY = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
 
     function run() external returns (address writer, address reader, address delegate) {
-        require(block.chainid == 1 || block.chainid == 31337, "Expected Ethereum or local fork");
         require(FACTORY.code.length != 0, "CREATE2 factory missing");
         vm.startBroadcast();
         writer = predicted(type(MulticallScripter).creationCode);

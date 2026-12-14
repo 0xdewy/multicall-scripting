@@ -96,6 +96,19 @@ contract SevenSevenZeroTwoCompatTest is Test {
         assertEq(account.isValidSignature(hash, new bytes(66)), bytes4(0xffffffff));
     }
 
+    function test_isValidSignature_rejects_malleated_and_invalid_v_signatures() public view {
+        bytes32 hash = keccak256("permit");
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(EOA_KEY, hash);
+        // Normalized v (0/1) is accepted.
+        assertEq(account.isValidSignature(hash, abi.encodePacked(r, s, uint8(v - 27))), bytes4(0x1626ba7e));
+        // High-s (EIP-2 malleable twin) is rejected.
+        bytes32 highS = bytes32(0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141 - uint256(s));
+        assertEq(account.isValidSignature(hash, abi.encodePacked(r, highS, uint8(v == 27 ? 28 : 27))), bytes4(0xffffffff));
+        // Invalid v values outside {0, 1, 27, 28} are rejected.
+        assertEq(account.isValidSignature(hash, abi.encodePacked(r, s, uint8(2))), bytes4(0xffffffff));
+        assertEq(account.isValidSignature(hash, abi.encodePacked(r, s, uint8(29))), bytes4(0xffffffff));
+    }
+
     function test_receives_erc721_and_erc1155_safe_transfers() public {
         sender.send721(eoa);
         sender.send1155(eoa);

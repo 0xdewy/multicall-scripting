@@ -82,12 +82,17 @@ revert or make the consumer read adjacent arguments; it is not a safe truncation
 
 | Selector | Error | Usual cause |
 |---|---|---|
+| `0xff633a38` | `LengthMismatch()` | `targets`, `offsets`, and packed frame counts differ, or buffer is not word-padded |
 | `0xcbce8a22` | `InsufficientReturnData()` | wrong target address (no code), wrong ABI, or `with_length` too large |
 | `0xd558ad4e` | `InvalidMemoryTarget()` | hand-built offsets; or a descriptor used by the *last* call's producer with no consumer region |
-| `0x6115f2de` | `InvalidOffset(uint256)` | hand-built offsets with a bad calltype byte |
+| `0x6115f2de` | `InvalidOffset(uint256)` | hand-built offsets with a bad calltype byte or `numVars > 3` |
 | `0x3b1a9b29` | `InvalidValueIndex()` | `msgValues` array does not match the offsets (rebuild, do not edit arrays by hand) |
 | `0xf0c49d44` | `RefundFailed()` | the caller is a contract without `receive()` and overpaid `msg.value` |
 | `0x60f8f321` | `EthNotAccepted()` | ETH sent directly to the executor; use `msgValue` on a call instead |
+| `0x82b42900` | `Unauthorized()` | 7702 `execute()` or `invalidateNonces()` called by an address other than the EOA itself |
+| `0x0819bdcd` | `SignatureExpired()` | 7702 `executeWithSignature()` called past `deadline` |
+| `0x8baa579f` | `InvalidSignature()` | bad 7702 signature, wrong nonce/chain/EOA, or malleable high-`s` |
+| `0x756688fe` | `InvalidNonce()` | `invalidateNonces(newNonce)` called with `newNonce <= nonce()` |
 | anything else | callee revert | bubbled unchanged; decode with the callee's ABI |
 
 The batch is atomic: a failing call reverts everything, including earlier transfers.
@@ -113,14 +118,14 @@ the EOA to `SevenSevenZeroTwoCaller` and either:
 
 - send the transaction **to your own address** calling `execute(...)`, or
 - sign `hashExecute(targets, offsets, calldatas, values, nonce(), deadline)` (EIP-712, domain
-  `MulticallScripter7702`/`2`, verifying contract = the EOA) and let a relayer call
+  `MulticallScripter7702`/`3`, verifying contract = the EOA) and let a relayer call
   `executeWithSignature(..., deadline, signature)`.
 
-The delegate has no other functions. `values` are paid from the EOA's balance.
+It also supports `invalidateNonces(newNonce)` (self-call only), ERC-1271 `isValidSignature` (65-byte and EIP-2098 64-byte), and ERC-721/1155 receiver hooks. `values` are paid from the EOA's balance.
 
 ## CLI
 
-`bun cli.js '<calls json>'` where each call is
+`bun js/cli.js '<calls json>'` (or `tx-builder '<calls json>'`) where each call is
 `{"abiPath","target","functionName","args","value"}` and an argument may be a reference
 `{"callIndex":0,"offset":0,"size":32}` (return-data byte offset and size of a static value).
 Prints the four inputs as JSON; used by the Foundry FFI tests.

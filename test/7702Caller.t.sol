@@ -263,8 +263,8 @@ contract SevenSevenZeroTwoCallerTest is Test, CallBuilder {
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(EOA_KEY, digest);
         bytes32 highS = bytes32(0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141 - uint256(s));
         bytes memory twin = abi.encodePacked(r, highS, uint8(v == 27 ? 28 : 27));
-        account.executeWithSignature(targets, offsets, pack(calldatas), values, deadline, twin);
         vm.expectRevert(SevenSevenZeroTwoCaller.InvalidSignature.selector);
+        account.executeWithSignature(targets, offsets, pack(calldatas), values, deadline, twin);
         account.executeWithSignature(targets, offsets, pack(calldatas), values, deadline, abi.encodePacked(r, s, v));
         assertEq(account.nonce(), 1);
         assertEq(target.value(), value);

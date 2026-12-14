@@ -83,7 +83,7 @@ impl ReturnRef {
             element_size: None,
             length: None,
             unsupported: None,
-            ty: String::new(),
+            ty: "ref".into(),
         }
     }
 

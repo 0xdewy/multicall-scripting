@@ -116,8 +116,8 @@ Build: the optimizer was off; it is now on (via-IR), and the compilation target 
   the bare executor. A call can spend an existing balance; insufficient available ETH causes
   the call to fail. The delegate deliberately spends its EOA's balance. Amounts returned by
   callees are not automatically swept as refunds; scripts must dispose of those assets.
-- **Signature malleability** is irrelevant to replay (nonces), but a low-`s` check is not
-  enforced; do not use the signature bytes as an identifier.
+- **Signature malleability.** `SevenSevenZeroTwoCaller` enforces EIP-2 low-`s` and `v ∈ {27, 28}` in
+  `_recover`, and nonces prevent replay. Even so, do not use raw signature bytes as an identifier.
 - **The Rust builder** covers scalar chaining and one dynamic value per call. Nested references
   and element access are JS-only.
 
@@ -209,34 +209,24 @@ access (26,490 → 26,495 at zero; 6,590 → 6,595 with initialized, warm nonce 
 intentional delegate hardening cost; write-executor gas did not increase.
 These are workload-specific receipts and measurements, not universal gas estimates.
 
-| Contract | CREATE2 address checked on the fork |
+**Superseded build — the rehearsal above has not been re-run.** Later changes (ERC-1271, token-receiver
+hooks, `invalidateNonces`, EIP-2098 and EIP-2 low-`s` on the delegate; scratch-space ETH accounting and
+self-refund skipping in the executor; validation-order alignment in the reader) change all three
+runtimes. Same compiler settings:
+
+| Contract | Predicted CREATE2 address (current build) |
 |---|---|
-| `MulticallScripter` | `0xe9Ac863E40A25d460299Bc1c514fd798020574cc` |
-| `MulticallScripterReadOnly` | `0xdf9e2601030184F463DB25D57be30cE1E035cEF8` |
-| `SevenSevenZeroTwoCaller` | `0x1D0E0C2bAd56212c16c2a64dB2A6cF2A7e20c03B` |
+| `MulticallScripter` | `0x08Dfb35ad5BFB9D2600799997Fb66B26e730dD2a` |
+| `MulticallScripterReadOnly` | `0x36c50836bA409501621cbeBB00581221e515e29a` |
+| `SevenSevenZeroTwoCaller` | `0xD397e9fF384eeB02965674366F6C98aD89046121` |
 
-Runtime code hashes for this tested build:
-
-```text
-MulticallScripter: 0xaae6b023e1b63db280bf39a5caf8393a7c5c641f22deea06f3d617ec92ca44d3
-MulticallScripterReadOnly: 0xc69d894479aeddc65682897328b79041d583c41ca6477a52b1b26a89225e6940
-SevenSevenZeroTwoCaller: 0x3b4eb5a03f2bbcdf18d564848190b265dd59d8411f5431e7beaabbcfa60ff665
-```
-
-**Superseded build — the rehearsal above has not been re-run.** A later change set (ERC-1271 and
-token-receiver support plus `invalidateNonces` on the delegate; scratch-space ETH accounting and
-self-refund skipping in the executor) changes all three runtimes. Same compiler settings:
+Runtime code hashes for the current build (run `script/rehearse.sh` before relying on them):
 
 ```text
 MulticallScripter: 0x725350d449c04afde8eb3b15c68e6c492b1eb794b6f18f8edc42219b82a61d9e
-MulticallScripterReadOnly: 0x7696fbbf3b981deb198cffe5cdea36c78d2432c7431bb2b5712ee840f1f2753b
-SevenSevenZeroTwoCaller: 0xae6a00e496f77ba0b49229bce1c8bdbba220230bd017bc6dc22ae992ce5f7663
+MulticallScripterReadOnly: 0x647b57017197b555bbdd8bb1aade7441014e768a7b0a6b167209e51c44b330a6
+SevenSevenZeroTwoCaller: 0x77cef3965909e3d5dcdcbc72952b18cbc36ed7ab8b5c441b2797f4f1460bc9c1
 ```
-
-Predicted CREATE2 addresses (computed, not yet checked on a fork): `MulticallScripter`
-`0x08Dfb35ad5BFB9D2600799997Fb66B26e730dD2a`, `MulticallScripterReadOnly`
-`0xe53302d56Ec35bd9eeE1d8cA4aAf2a2773fA72cD`, `SevenSevenZeroTwoCaller`
-`0x9a8e8798d639c7A2d64e801C2c800a300bEa1689`. Run `bash script/rehearse.sh` before relying on them.
 
 ### Compiler review and remaining release work
 

@@ -26,6 +26,20 @@ const pad32 = (n) => Math.ceil(n / WORD) * WORD;
 // bytes a call occupies in the executor's calldata region: [length word][data padded to 32]
 const regionSize = (calldataHex) => WORD + pad32((calldataHex.length - 2) / 2);
 
+function parseInteger(value, errorMessage) {
+    if (!["bigint", "string", "number"].includes(typeof value)
+        || (typeof value === "string" && value.trim() === "")) throw new Error(errorMessage);
+    if (typeof value === "number" && !Number.isSafeInteger(value)) throw new Error("Use BigInt or a string for large integers");
+    try { return BigInt(value); }
+    catch { throw new Error(errorMessage); }
+}
+
+function uint256(value, label) {
+    const parsed = parseInteger(value, `${label} must fit uint256`);
+    if (parsed < 0n || parsed >= (1n << 256n)) throw new Error(`${label} must fit uint256`);
+    return parsed;
+}
+
 // =============================== ABI layout ===============================
 // `param` is an ABI parameter object: { type, name?, components? }
 
@@ -86,7 +100,7 @@ function locate(params, base, path, calldata) {
     let headPos = base;
     for (let i = 0; i < params.length; i++) {
         const p = params[i];
-        if (typeof key === "number" ? key === i : p.name === key) return locateIn(p, headPos, base, rest, calldata);
+        if (typeof key === "number" ? key === i : (p.name || String(i)) === key) return locateIn(p, headPos, base, rest, calldata);
         headPos += headSize(p);
     }
     throw new Error(`cannot locate argument ${key}`);
@@ -163,7 +177,7 @@ function arrayProxy(desc) {
                     for (let i = 0; i < (target.length ?? 0); i++) yield receiver[i];
                 };
             }
-            const index = typeof prop === "string" ? Number(prop) : NaN;
+            const index = typeof prop === "string" && /^(0|[1-9]\d*)$/.test(prop) ? Number(prop) : NaN;
             if (!Number.isInteger(index) || index < 0) return Reflect.get(target, prop, receiver);
             if (target.unsupported) throw new Error(target.unsupported);
             if (target.requiresLength) throw new Error(`${target.type}: call with_length(n) before indexing elements`);
@@ -253,14 +267,13 @@ function prepare(value, param) {
     }
     if (param.type === "tuple") {
         const entries = param.components.map((c, i) => {
-            const v = Array.isArray(value) ? value[i] : value[c.name];
+            const v = Array.isArray(value) ? value[i] : value[c.name || String(i)];
             return [c.name || String(i), prepare(v, c)];
         });
         return Array.isArray(value) ? entries.map(([, v]) => v) : Object.fromEntries(entries);
     }
     if (/^u?int\d*$/.test(param.type)) {
-        if (typeof value === "number" && !Number.isSafeInteger(value)) throw new Error("Use BigInt or a string for large integers");
-        return BigInt(value);
+        return parseInteger(value, `Expected an integer for ${param.type}`);
     }
     if (param.type.startsWith("bytes") && (typeof value !== "string" || !value.startsWith("0x"))) {
         throw new Error(`Bytes arguments must be hex strings: ${value}`);
@@ -331,11 +344,7 @@ export class TransactionBuilder {
             throw new Error(`Argument count mismatch: ${args.length} vs ${fn.inputs.length}`);
         }
         const isStatic = fn.stateMutability === "view" || fn.stateMutability === "pure";
-        if (!["bigint", "string", "number"].includes(typeof msgValue)
-            || (typeof msgValue === "string" && msgValue.trim() === "")) throw new Error("msg.value must fit uint256");
-        if (typeof msgValue === "number" && !Number.isSafeInteger(msgValue)) throw new Error("Use BigInt or a string for large integers");
-        msgValue = BigInt(msgValue);
-        if (msgValue < 0n || msgValue >= (1n << 256n)) throw new Error("msg.value must fit uint256");
+        msgValue = uint256(msgValue, "msg.value");
         if (isStatic && msgValue > 0n) throw new Error(`${functionName} is ${fn.stateMutability}; it cannot receive msg.value`);
 
         const refs = [];
@@ -398,12 +407,16 @@ export class TransactionBuilder {
         if (fn.outputs.length !== 1) return outputs;
         const only = outputs[0];
         if (only instanceof Descriptor || Array.isArray(only)) return only;
-        // sole struct output: positional array that also answers to field names
-        const positional = Object.values(only);
-        for (const key of Object.keys(only)) {
-            Object.defineProperty(positional, key, { get: () => only[key], enumerable: false });
-        }
-        return positional;
+        // sole struct output: answers to field names, positional indices, and array destructuring
+        const result = { ...only };
+        const values = Object.values(only);
+        values.forEach((value, i) => {
+            if (!Object.hasOwn(result, String(i))) {
+                Object.defineProperty(result, i, { value, enumerable: false });
+            }
+        });
+        Object.defineProperty(result, Symbol.iterator, { value: () => values[Symbol.iterator](), enumerable: false });
+        return result;
     }
 
     /** The four inputs for MulticallScripter.execute(targets, offsets, calldatas, msgValues). */

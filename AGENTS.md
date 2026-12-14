@@ -15,7 +15,7 @@ src/MulticallScripter.sol   executor (Yul). Constants contract mirrors the schem
 src/MulticallScripterReadOnly.sol  view twin: staticcall everything, return bytes[] of all return data
 src/7702Caller.sol          EIP-7702 delegate: self-call or EIP-712 signed batch.
 schema/offset-schema.json   canonical bit layout. Edit this first.
-js/encoding.js              offset encode/decode (reads js/offset-schema.json, a synced mirror)
+js/encoding.js              offset encode/decode (reads js/offset-schema.js, a synced mirror)
 js/index.js                 TransactionBuilder + ABI layout engine + descriptors
 js/cli.js                   JSON in → {targets, offsets, calldatas, msgValues} out (used by FFI tests)
 js/test/*.test.js           bun unit tests;  js/test/*.js (no .test) are FFI scripts run by forge

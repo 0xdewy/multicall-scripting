@@ -216,11 +216,13 @@ describe("decode helpers", () => {
 
     test("decodeValueIndex returns packed value for 0xFE", () => {
         expect(decodeValueIndex(stateChangingCall(3), 0xFE)).toBe(3);
+        expect(decodeValueIndex(stateChangingCall(3), CALL_FLAG)).toBe(3);
     });
 
     test("decodeValueIndex returns packed value for 0xFB", () => {
         const o = callPartialReturn(5, [1n], [2n], [3n], 4n);
         expect(decodeValueIndex(o, 0xFB)).toBe(5);
+        expect(decodeValueIndex(o, CALL_PARTIAL_RETURN_FLAG)).toBe(5);
     });
 });
 

@@ -1,6 +1,17 @@
+#!/usr/bin/env node
+import { realpathSync } from "fs";
 import { fileURLToPath } from "url";
 import { TransactionBuilder, Descriptor } from "./index.js";
 import { loadABI } from "./abi.js";
+
+function parseRefInt(value) {
+  if (typeof value === "number") return Number.isSafeInteger(value) && value >= 0 ? value : NaN;
+  if (typeof value === "string" && /^\d+$/.test(value)) {
+    const n = Number(value);
+    return Number.isSafeInteger(n) ? n : NaN;
+  }
+  return NaN;
+}
 
 export function addCallsAndBuild(calls) {
   const transactionBuilder = new TransactionBuilder();
@@ -16,14 +27,14 @@ export function addCallsAndBuild(calls) {
       const processedArgs = call.args.map((arg, index) => {
         // a reference to an earlier call's return data: { callIndex, offset, size }
         if (arg && typeof arg === "object" && !Array.isArray(arg) && "callIndex" in arg) {
-          const [callIndex, offset, size] = [arg.callIndex, arg.offset, arg.size].map(Number);
-          if (![callIndex, offset, size].every(Number.isInteger)) {
+          const [callIndex, offset, size] = [arg.callIndex, arg.offset, arg.size].map(parseRefInt);
+          if (![callIndex, offset, size].every(Number.isSafeInteger)) {
             throw new Error(`Invalid partial return reference object at index ${index}`);
           }
           return new Descriptor({ callIndex, offset, size, type: "ref", isDynamic: false, requiresLength: false, unsupported: null });
         }
-        const inputType = functionAbi.inputs[index].type;
-        if (inputType.includes("int") &&
+        const inputType = functionAbi.inputs[index]?.type;
+        if (inputType?.includes("int") &&
             typeof arg === "string" && (arg.startsWith("0x") || /^-?\d+$/.test(arg))) {
           try {
             return BigInt(arg);
@@ -74,5 +85,8 @@ function main() {
   }
 }
 
-const isMain = process.argv[1] === fileURLToPath(import.meta.url);
+let isMain = false;
+try {
+  isMain = Boolean(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+} catch {}
 if (isMain) main();
