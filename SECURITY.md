@@ -218,14 +218,14 @@ runtimes. Same compiler settings:
 |---|---|
 | `MulticallScripter` | `0x08Dfb35ad5BFB9D2600799997Fb66B26e730dD2a` |
 | `MulticallScripterReadOnly` | `0x36c50836bA409501621cbeBB00581221e515e29a` |
-| `SevenSevenZeroTwoCaller` | `0xD397e9fF384eeB02965674366F6C98aD89046121` |
+| `SevenSevenZeroTwoCaller` | `0x1E369D378Ca49396bAAE0acfa52C076023f31419` |
 
 Runtime code hashes for the current build (run `script/rehearse.sh` before relying on them):
 
 ```text
 MulticallScripter: 0x725350d449c04afde8eb3b15c68e6c492b1eb794b6f18f8edc42219b82a61d9e
 MulticallScripterReadOnly: 0x647b57017197b555bbdd8bb1aade7441014e768a7b0a6b167209e51c44b330a6
-SevenSevenZeroTwoCaller: 0x77cef3965909e3d5dcdcbc72952b18cbc36ed7ab8b5c441b2797f4f1460bc9c1
+SevenSevenZeroTwoCaller: 0xcbe4dbe46f37bef62ef6ea9454accb76736ae2c058eae48565f207569d647d73
 ```
 
 ### Compiler review and remaining release work

@@ -70,7 +70,10 @@ else
     bun js/test/enso-mainnet.js "$FORK_LOCAL"
   elif [[ -f .env ]] && grep -q '^ENSO_API_KEY=.' .env; then
     echo '[4/5] Running live Enso parity and gas benchmarks (from .env)'
-    bun --env-file=.env js/test/enso-mainnet.js "$FORK_LOCAL"
+    ENSO_KEY_FROM_ENV=$(sed -n 's/^ENSO_API_KEY=//p' .env | tail -n 1 | tr -d '\r')
+    ENSO_KEY_FROM_ENV=${ENSO_KEY_FROM_ENV#\"}; ENSO_KEY_FROM_ENV=${ENSO_KEY_FROM_ENV%\"}
+    ENSO_KEY_FROM_ENV=${ENSO_KEY_FROM_ENV#\'}; ENSO_KEY_FROM_ENV=${ENSO_KEY_FROM_ENV%\'}
+    ENSO_API_KEY="$ENSO_KEY_FROM_ENV" bun js/test/enso-mainnet.js "$FORK_LOCAL"
   else
     echo '[4/5] SKIP Enso live parity tests (ENSO_API_KEY not set)'
   fi

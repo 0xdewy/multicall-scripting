@@ -137,7 +137,7 @@ Quote integers larger than `Number.MAX_SAFE_INTEGER` (`9007199254740991`); both 
 
 Memory targets are byte offsets relative to the start of the **next** call's calldata. Builders automatically add the frame sizes of intermediate calls.
 
-> **v2 ABI note:** `execute` takes a single packed `bytes` buffer (`calldatas`) instead of `bytes[]`, `SevenSevenZeroTwoCaller` uses EIP-712 domain version `3` with an ERC-7201 namespaced nonce, and Rust's `decode_partial_return` returns `Result`. Rebuild saved batches and signatures from v1.
+> **v2 ABI note:** `execute` takes a single packed `bytes` buffer (`calldatas`) instead of `bytes[]`, `SevenSevenZeroTwoCaller` uses EIP-712 domain version `3` with an ERC-7201 namespaced nonce, sole struct outputs from `addCall` return an iterable object with named and indexed properties (not an `Array`), and Rust's `decode_partial_return` returns `Result`. Rebuild saved batches and signatures from v1.
 
 ### Offset word layouts
 

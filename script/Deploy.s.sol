@@ -14,6 +14,8 @@ contract Deploy is Script {
     address public constant FACTORY = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
 
     function run() external returns (address writer, address reader, address delegate) {
+        uint256 expectedChainId = vm.envOr("EXPECTED_CHAIN_ID", uint256(0));
+        if (expectedChainId != 0) require(block.chainid == expectedChainId, "Chain ID mismatch");
         require(FACTORY.code.length != 0, "CREATE2 factory missing");
         vm.startBroadcast();
         writer = predicted(type(MulticallScripter).creationCode);
