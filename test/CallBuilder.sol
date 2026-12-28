@@ -3,129 +3,135 @@ pragma solidity ^0.8.28;
 
 import {Constants} from "src/MulticallScripter.sol";
 
-/// @dev Test-only helpers: offset-word encoders (mirrors js/encoding.js and rust/crates/codec) plus a
-/// small Solidity DSL (`Scripter`) for building call chains in Foundry tests. Not deployed.
-contract CallDecoder is Constants {
-    function getValueIndex(uint256 offset) public pure returns (uint256) {
-        return (offset >> 240) & 0xFF;
-    }
-
-    function getMemTarget(uint256 offset) public pure returns (uint256) {
-        return (offset >> 120) & ((uint256(1) << 120) - 1);
-    }
-
-    function getResultLength(uint256 offset) public pure returns (uint256) {
-        return offset & ((uint256(1) << 120) - 1);
-    }
-}
-
+/// @dev Test-only helpers: packed script encoders (mirroring js/encoding.js and rust/crates/codec)
+/// plus a small Solidity DSL (`Scripter`) for building call chains in Foundry tests. Not deployed.
 contract CallBuilder is Constants {
-    function pack(bytes[] memory calls) internal pure returns (bytes memory script) {
-        uint256 size;
-        for (uint256 i; i < calls.length; ++i) {
-            size += 32 + ((calls[i].length + 31) / 32) * 32;
-        }
-        script = new bytes(size);
+    uint256 internal constant HEADER_BYTES = 21;
+    uint256 internal constant VALUE_BYTES = 32;
+    uint256 internal constant ARGS_LEN_BYTES = 2;
+    uint256 internal constant CD_OFFSET = HEADER_BYTES + ARGS_LEN_BYTES; // 23 bytes
+
+    struct Splice {
+        uint24 dest;
+        uint16 src;
+        uint16 len;
+    }
+
+    function encodeRecord(
+        address target,
+        bytes memory data,
+        bool isStatic,
+        bool hasValue,
+        uint256 value,
+        Splice[] memory splices
+    ) internal pure returns (bytes memory rec) {
+        bool includeValue = hasValue || value > 0;
+        require(!(isStatic && includeValue), "static call with value");
+        require(data.length <= type(uint16).max, "calldata too long");
+        require(splices.length <= SPLICE_COUNT_MASK, "too many splices");
+
+        uint8 flags = uint8(splices.length);
+        if (isStatic) flags |= uint8(FLAG_STATIC);
+        if (includeValue) flags |= uint8(FLAG_VALUE);
+
+        uint256 total = HEADER_BYTES + (includeValue ? VALUE_BYTES : 0) + ARGS_LEN_BYTES + data.length
+            + splices.length * SPLICE_SIZE;
+        rec = new bytes(total);
+
         uint256 cursor;
-        for (uint256 i; i < calls.length; ++i) {
-            bytes memory data = calls[i];
-            assembly ("memory-safe") {
-                let dest := add(add(script, 32), cursor)
-                mstore(dest, mload(data))
-                mcopy(add(dest, 32), add(data, 32), mload(data))
+        assembly ("memory-safe") {
+            let base := add(rec, 32)
+            mstore8(base, flags)
+            // write 20-byte address starting at base + 1
+            let shifted := shl(96, target)
+            for { let i := 0 } lt(i, 20) { i := add(i, 1) } {
+                mstore8(add(base, add(1, i)), byte(i, shifted))
             }
-            cursor += 32 + ((data.length + 31) / 32) * 32;
+            cursor := 21
+            if includeValue {
+                mstore(add(base, cursor), value)
+                cursor := add(cursor, 32)
+            }
+            let len := mload(data)
+            mstore8(add(base, cursor), shr(8, len))
+            mstore8(add(base, add(cursor, 1)), and(len, 0xFF))
+            cursor := add(cursor, 2)
+            mcopy(add(base, cursor), add(data, 32), len)
+            cursor := add(cursor, len)
+        }
+
+        for (uint256 i; i < splices.length; ++i) {
+            uint24 dest = splices[i].dest;
+            uint16 src = splices[i].src;
+            uint16 slen = splices[i].len;
+            assembly ("memory-safe") {
+                let p := add(add(rec, 32), cursor)
+                mstore8(p, shr(16, dest))
+                mstore8(add(p, 1), and(shr(8, dest), 0xFF))
+                mstore8(add(p, 2), and(dest, 0xFF))
+                mstore8(add(p, 3), shr(8, src))
+                mstore8(add(p, 4), and(src, 0xFF))
+                mstore8(add(p, 5), shr(8, slen))
+                mstore8(add(p, 6), and(slen, 0xFF))
+            }
+            cursor += SPLICE_SIZE;
         }
     }
 
-    //      8         8           120         120
-    // <calltype><valueIndex><memTarget><resultLength>
-    function staticCall(uint256 memTarget, uint256 resultLength) internal pure returns (uint256) {
-        return _regular(STATIC_CALL_FLAG, 0, memTarget, resultLength);
+    function encodeStatic(address target, bytes memory data) internal pure returns (bytes memory) {
+        Splice[] memory empty;
+        return encodeRecord(target, data, true, false, 0, empty);
     }
 
-    // CALL with no msg.value and no return data
-    function stateChangingCall() internal pure returns (uint256) {
-        return _regular(CALL_FLAG, 0, 0, 0);
-    }
-
-    // CALL with msg.value. msgValueIndex is 1-based: 0 = no value, 1 = values[0].
-    function stateChangingCall(uint256 msgValueIndex) internal pure returns (uint256) {
-        return _regular(CALL_FLAG, msgValueIndex, 0, 0);
-    }
-
-    function stateChangingCall(uint256 msgValueIndex, uint256 memTarget, uint256 resultLength)
+    function encodeStatic(address target, bytes memory data, uint24 dest, uint16 src, uint16 len)
         internal
         pure
-        returns (uint256)
+        returns (bytes memory)
     {
-        return _regular(CALL_FLAG, msgValueIndex, memTarget, resultLength);
+        Splice[] memory splices = new Splice[](1);
+        splices[0] = Splice(dest, src, len);
+        return encodeRecord(target, data, true, false, 0, splices);
     }
 
-    //     8           8      120 (40x3)    48 (16x3)       48 (16x3)        16          8
-    // <calltype><valueIndex><memTargets><resultLengths><returnOffsets><returnDataSize><num_vars>
-    function staticCallPartialReturn(
-        uint256[] memory memTargets,
-        uint256[] memory resultLengths,
-        uint256[] memory returnOffsets,
-        uint256 returnDataSize
-    ) internal pure returns (uint256) {
-        return _partial(STATIC_CALL_PARTIAL_RETURN_FLAG, 0, memTargets, resultLengths, returnOffsets, returnDataSize);
-    }
-
-    function callPartialReturn(
-        uint256 msgValueIndex,
-        uint256[] memory memTargets,
-        uint256[] memory resultLengths,
-        uint256[] memory returnOffsets,
-        uint256 returnDataSize
-    ) internal pure returns (uint256) {
-        return _partial(
-            CALL_PARTIAL_RETURN_FLAG, msgValueIndex, memTargets, resultLengths, returnOffsets, returnDataSize
-        );
-    }
-
-    function _regular(uint256 flag, uint256 msgValueIndex, uint256 memTarget, uint256 resultLength)
-        private
+    function encodeStatic(address target, bytes memory data, Splice[] memory splices)
+        internal
         pure
-        returns (uint256)
+        returns (bytes memory)
     {
-        require(msgValueIndex <= type(uint8).max, "msgValueIndex too large");
-        require(memTarget <= type(uint120).max, "memTarget value too large");
-        require(resultLength <= type(uint120).max, "resultLength value too large");
-        return (flag << VALUE_OFFSET) | (msgValueIndex << 240) | (memTarget << 120) | resultLength;
+        return encodeRecord(target, data, true, false, 0, splices);
     }
 
-    function _partial(
-        uint256 flag,
-        uint256 msgValueIndex,
-        uint256[] memory memTargets,
-        uint256[] memory resultLengths,
-        uint256[] memory returnOffsets,
-        uint256 returnDataSize
-    ) private pure returns (uint256) {
-        uint256 len = memTargets.length;
-        require(len == resultLengths.length && len == returnOffsets.length, "array length mismatch");
-        require(len <= PARTIAL_RETURN_VARS, "invalid number of params");
-        require(msgValueIndex <= type(uint8).max, "msgValueIndex too large");
-        require(returnDataSize <= type(uint16).max, "returnLength is too large");
+    function encodeCall(address target, bytes memory data) internal pure returns (bytes memory) {
+        Splice[] memory empty;
+        return encodeRecord(target, data, false, false, 0, empty);
+    }
 
-        uint256 packedTargets;
-        uint256 packedLengths;
-        uint256 packedOffsets;
-        for (uint256 i = 0; i < len; i++) {
-            require(memTargets[i] <= type(uint40).max, "memTarget value too large");
-            require(resultLengths[i] <= type(uint16).max, "resultLength value too large");
-            require(returnOffsets[i] <= type(uint16).max, "returnOffset value too large");
-            // MSB-first: var 0 occupies the highest bits of each field
-            uint256 slot = PARTIAL_RETURN_VARS - (i + 1);
-            packedTargets |= memTargets[i] << (slot * 40);
-            packedLengths |= resultLengths[i] << (slot * 16);
-            packedOffsets |= returnOffsets[i] << (slot * 16);
-        }
+    function encodeCall(address target, bytes memory data, uint256 value) internal pure returns (bytes memory) {
+        Splice[] memory empty;
+        return encodeRecord(target, data, false, value > 0, value, empty);
+    }
 
-        return (flag << VALUE_OFFSET) | (msgValueIndex << 240) | (packedTargets << 120) | (packedLengths << 72)
-            | (packedOffsets << 24) | (returnDataSize << 8) | len;
+    function encodeCall(address target, bytes memory data, uint256 value, uint24 dest, uint16 src, uint16 len)
+        internal
+        pure
+        returns (bytes memory)
+    {
+        Splice[] memory splices = new Splice[](1);
+        splices[0] = Splice(dest, src, len);
+        return encodeRecord(target, data, false, value > 0, value, splices);
+    }
+
+    function encodeCall(address target, bytes memory data, uint256 value, Splice[] memory splices)
+        internal
+        pure
+        returns (bytes memory)
+    {
+        return encodeRecord(target, data, false, value > 0, value, splices);
+    }
+
+    function encodeDynamicValueCall(address target, bytes memory data) internal pure returns (bytes memory) {
+        Splice[] memory empty;
+        return encodeRecord(target, data, false, true, 0, empty);
     }
 }
 
@@ -136,7 +142,6 @@ library VarLib {
         uint256 length;
     }
 
-    // first / second / third 32-byte word of a call's return data or arguments
     function first(uint256 callIndex) internal pure returns (Var memory) {
         return Var(callIndex, 0x0, 0x20);
     }
@@ -154,98 +159,108 @@ library VarLib {
     }
 }
 
-/// @dev Minimal Solidity-side transaction builder for tests: record calls, wire outputs to inputs,
-/// then `build()` the four arrays `MulticallScripter.execute` expects.
+/// @dev Minimal Solidity-side transaction builder for tests: record calls, wire outputs to inputs
+/// or ETH values, then `build()` the packed `bytes script` `MulticallScripter.execute` expects.
 contract Scripter is CallBuilder {
+    struct LogicalSplice {
+        uint256 consumer;
+        bool isValue;
+        uint256 targetOffset;
+        uint16 src;
+        uint16 len;
+    }
+
     struct Call {
         address target;
         bytes fnCalldata;
-        uint256 calltypeFlag;
-        uint256 memPos; // byte position of this call's calldata within the concatenated region
-        uint256[] memTargets;
-        uint256[] returnDataLens;
-        uint256[] returnDataOffsets;
+        bool isStatic;
+        bool hasValue;
         uint256 msgValue;
+        LogicalSplice[] splices;
     }
 
     Call[] public calls;
-    uint256 public freeMem;
 
-    function _pushCall(address target, bytes memory callData, uint256 callType, uint256 value)
+    function _pushCall(address target, bytes memory callData, bool isStatic, bool hasValue, uint256 value)
         private
-        returns (uint256)
+        returns (uint256 idx)
     {
-        uint256[] memory empty;
-        calls.push(Call(target, callData, callType, freeMem, empty, empty, empty, value));
-        freeMem += callData.length;
-        return calls.length - 1;
+        idx = calls.length;
+        calls.push();
+        Call storage c = calls[idx];
+        c.target = target;
+        c.fnCalldata = callData;
+        c.isStatic = isStatic;
+        c.hasValue = hasValue || value > 0;
+        c.msgValue = value;
     }
 
     function call_static(address target, bytes memory callData) external returns (uint256) {
-        return _pushCall(target, callData, STATIC_CALL_FLAG, 0);
+        return _pushCall(target, callData, true, false, 0);
     }
 
     function call(address target, bytes memory callData, uint256 value) external returns (uint256) {
-        return _pushCall(target, callData, CALL_FLAG, value);
+        return _pushCall(target, callData, false, value > 0, value);
     }
 
-    // splice `returnData` (a slice of an earlier call's return data) over `callParameter` of a later call
+    function callDynamicValue(address target, bytes memory callData) external returns (uint256) {
+        return _pushCall(target, callData, false, true, 0);
+    }
+
     function useCallOutput(VarLib.Var memory returnData, VarLib.Var memory callParameter) public {
         require(returnData.callIndex < callParameter.callIndex, "Can only use output from previous calls");
-        Call storage thisCall = calls[callParameter.callIndex];
-        Call storage oldCall = calls[returnData.callIndex];
-
-        // memTarget is relative to the start of the call *after* oldCall
-        uint256 memTarget = (thisCall.memPos + callParameter.start + 0x4) - (oldCall.memPos + oldCall.fnCalldata.length);
-        oldCall.memTargets.push(memTarget);
-        oldCall.returnDataLens.push(callParameter.length);
-        oldCall.returnDataOffsets.push(returnData.start);
+        calls[returnData.callIndex].splices.push(
+            LogicalSplice({
+                consumer: callParameter.callIndex,
+                isValue: false,
+                targetOffset: callParameter.start + 4,
+                src: uint16(returnData.start),
+                len: uint16(callParameter.length)
+            })
+        );
     }
 
-    function build()
-        external
-        view
-        returns (address[] memory targets, uint256[] memory offsets, bytes[] memory datas, uint256[] memory values)
-    {
-        uint256 len = calls.length;
-        targets = new address[](len);
-        offsets = new uint256[](len);
-        datas = new bytes[](len);
-        values = new uint256[](len);
-        uint256 numValues;
+    function useCallOutputAsValue(VarLib.Var memory returnData, uint256 consumerCallIndex) public {
+        require(returnData.callIndex < consumerCallIndex, "Can only use output from previous calls");
+        require(calls[consumerCallIndex].hasValue, "Consumer call must have hasValue");
+        calls[returnData.callIndex].splices.push(
+            LogicalSplice({
+                consumer: consumerCallIndex,
+                isValue: true,
+                targetOffset: 0,
+                src: uint16(returnData.start),
+                len: 32
+            })
+        );
+    }
 
-        for (uint256 i; i < len; i++) {
+    function build() external view returns (bytes memory script) {
+        uint256 n = calls.length;
+        uint256[] memory recStart = new uint256[](n);
+        uint256[] memory recEnd = new uint256[](n);
+        uint256 cursor;
+
+        for (uint256 i; i < n; ++i) {
             Call storage c = calls[i];
-            targets[i] = c.target;
-            datas[i] = c.fnCalldata;
-
-            uint256 msgValueIndex;
-            if (c.msgValue > 0) {
-                values[numValues] = c.msgValue;
-                msgValueIndex = ++numValues;
-            }
-
-            uint256 returnDataSize;
-            for (uint256 j = 0; j < c.returnDataOffsets.length; j++) {
-                uint256 end = c.returnDataOffsets[j] + c.returnDataLens[j];
-                if (end > returnDataSize) returnDataSize = end;
-            }
-
-            if (c.calltypeFlag == STATIC_CALL_FLAG) {
-                offsets[i] = c.memTargets.length == 0
-                    ? staticCall(0, 0)
-                    : staticCallPartialReturn(c.memTargets, c.returnDataLens, c.returnDataOffsets, returnDataSize);
-            } else {
-                offsets[i] = c.memTargets.length == 0
-                    ? stateChangingCall(msgValueIndex)
-                    : callPartialReturn(
-                        msgValueIndex, c.memTargets, c.returnDataLens, c.returnDataOffsets, returnDataSize
-                    );
-            }
+            recStart[i] = cursor;
+            cursor += HEADER_BYTES + (c.hasValue ? VALUE_BYTES : 0) + ARGS_LEN_BYTES + c.fnCalldata.length
+                + c.splices.length * SPLICE_SIZE;
+            recEnd[i] = cursor;
         }
 
-        assembly {
-            mstore(values, numValues)
+        for (uint256 i; i < n; ++i) {
+            Call storage c = calls[i];
+            Splice[] memory resolved = new Splice[](c.splices.length);
+            for (uint256 j; j < c.splices.length; ++j) {
+                LogicalSplice storage ls = c.splices[j];
+                Call storage consumer = calls[ls.consumer];
+                uint256 absDest = ls.isValue
+                    ? recStart[ls.consumer] + HEADER_BYTES
+                    : recStart[ls.consumer] + HEADER_BYTES + (consumer.hasValue ? VALUE_BYTES : 0) + ARGS_LEN_BYTES
+                        + ls.targetOffset;
+                resolved[j] = Splice(uint24(absDest - recEnd[i]), ls.src, ls.len);
+            }
+            script = bytes.concat(script, encodeRecord(c.target, c.fnCalldata, c.isStatic, c.hasValue, c.msgValue, resolved));
         }
     }
 }

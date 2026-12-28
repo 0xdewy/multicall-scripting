@@ -25,7 +25,6 @@ export function addCallsAndBuild(calls) {
         throw new Error(`Function ${call.functionName} not found in ABI`);
       }
       const processedArgs = call.args.map((arg, index) => {
-        // a reference to an earlier call's return data: { callIndex, offset, size }
         if (arg && typeof arg === "object" && !Array.isArray(arg) && "callIndex" in arg) {
           const [callIndex, offset, size] = [arg.callIndex, arg.offset, arg.size].map(parseRefInt);
           if (![callIndex, offset, size].every(Number.isSafeInteger)) {
@@ -44,12 +43,20 @@ export function addCallsAndBuild(calls) {
         }
         return arg;
       });
+      let msgValue = call.value == null ? 0n : call.value;
+      if (msgValue && typeof msgValue === "object" && !Array.isArray(msgValue) && "callIndex" in msgValue) {
+        const [callIndex, offset, size] = [msgValue.callIndex, msgValue.offset, msgValue.size].map(parseRefInt);
+        if (![callIndex, offset, size].every(Number.isSafeInteger)) {
+          throw new Error("Invalid dynamic value reference object");
+        }
+        msgValue = new Descriptor({ callIndex, offset, size, type: "ref", isDynamic: false, requiresLength: false, unsupported: null });
+      }
       transactionBuilder.addCall(
         abi,
         call.target,
         call.functionName,
         processedArgs,
-        call.value == null ? 0n : call.value,
+        msgValue,
       );
     } catch (error) {
       throw new Error(`Error processing call ${call.functionName}: ${error.message}`, { cause: error });
@@ -70,14 +77,8 @@ function main() {
       if (!Number.isSafeInteger(value)) throw new Error("JSON numbers must be safe integers; quote large integers");
       return value.toString();
     });
-    const result = addCallsAndBuild(calls);
-    const serializableResult = {
-      targets: result.targets,
-      offsets: result.offsets.map((offset) => offset.toString()),
-      calldatas: result.calldatas,
-      msgValues: result.msgValues.map((value) => value.toString()),
-    };
-    console.log(JSON.stringify(serializableResult));
+    const script = addCallsAndBuild(calls);
+    console.log(JSON.stringify({ script }));
   } catch (error) {
     process.stderr.write(`Error: ${error.message}\n`);
     if (error.cause) process.stderr.write(`Caused by: ${error.cause.message}\n`);

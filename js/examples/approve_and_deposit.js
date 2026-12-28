@@ -87,10 +87,7 @@ const aTokenBalance = builder.addCall(ATOKEN_ABI, AUSDC, "balanceOf", [USER]);
 // For this example we just build and inspect the calldata.
 void aTokenBalance;
 
-const { targets, offsets, calldatas, msgValues } = builder.build();
+const script = builder.build();
 
-console.log("approve → deposit → balanceOf (atomic):");
-console.log("  targets:   ", targets);
-console.log("  offsets:   ", offsets.map(o => "0x" + o.toString(16)));
-console.log("  calldatas: ", calldatas);
-console.log("  msgValues: ", msgValues);
+console.log("approve -> deposit -> balanceOf (atomic):");
+console.log("  script:", script);

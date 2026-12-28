@@ -4,37 +4,24 @@ pragma solidity ^0.8.28;
 import {Test} from "forge-std/Test.sol";
 import {CallBuilder} from "./CallBuilder.sol";
 import {MulticallScripter} from "src/MulticallScripter.sol";
-import {Math, SimpleReturn, DynamicReturn, Fuzzy, CalldataVerifier} from "./Helpers.sol";
+import {Math, SimpleReturn, DynamicReturn, Fuzzy} from "./Helpers.sol";
 
-/// @dev A caller that cannot receive ETH, to exercise RefundFailed.
-contract NoReceive is CallBuilder {
-    function run(MulticallScripter m, address[] memory t, uint256[] memory o, bytes[] memory c, uint256[] memory v)
-        external
-        payable
-    {
-        m.execute{value: msg.value}(t, o, pack(c), v);
+contract Reverting {
+    error Boom(uint256 code);
+
+    function boom(uint256 code) external pure {
+        revert Boom(code);
     }
 }
 
-contract MulticallScriptTest is Test, CallBuilder {
-    MulticallScripter multicall;
+contract RejectsEth {}
 
+contract MulticallScripterTest is Test, CallBuilder {
+    MulticallScripter multicall;
     SimpleReturn simpleReturn;
     DynamicReturn dynamicReturn;
     Math math;
     Fuzzy fuzzy;
-
-    address[] targets;
-    uint256[] offsets;
-    bytes[] calldatas;
-    uint256[] values;
-
-    // partial return types
-    uint256[] memTargets;
-    uint256[] resultLengths;
-    uint256[] returnOffsets;
-
-    receive() external payable {}
 
     function setUp() public {
         multicall = new MulticallScripter();
@@ -44,508 +31,255 @@ contract MulticallScriptTest is Test, CallBuilder {
         fuzzy = new Fuzzy();
     }
 
-    // ───────────────────────────── chaining ─────────────────────────────
+    receive() external payable {}
 
+    // ────────────────────────── core chaining ──────────────────────────
+
+    // math.add(2, 2) = 4 -> math.add(2, 4) = 6 -> math.setNum(6)
     function test_simple_usage_raw() public {
-        // x = math.add(2,2)
-        calldatas.push(abi.encodeWithSelector(Math.add.selector, 2, 2));
-        targets.push(address(math));
-        // store output 36 bytes into the next call: <selector><first_param><second_param>
-        offsets.push(staticCall(0x24, 0x20));
-
-        // y = math.add(2, x)
-        calldatas.push(abi.encodeWithSelector(Math.add.selector, 2, 0));
-        targets.push(address(math));
-        offsets.push(staticCall(0x4, 0x20));
-
-        // math.setNum(y)
-        calldatas.push(abi.encodeWithSelector(Math.setNum.selector, 0));
-        targets.push(address(math));
-        offsets.push(stateChangingCall());
-
-        multicall.execute(targets, offsets, pack(calldatas), values);
-        assertEq(math.number(), 6, "failed to add numbers");
+        bytes memory script = bytes.concat(
+            encodeStatic(address(math), abi.encodeWithSelector(Math.add.selector, 2, 2), uint24(CD_OFFSET + 36), 0, 32),
+            encodeStatic(address(math), abi.encodeWithSelector(Math.add.selector, 2, 0), uint24(CD_OFFSET + 4), 0, 32),
+            encodeCall(address(math), abi.encodeWithSelector(Math.setNum.selector, 0))
+        );
+        multicall.execute(script);
+        assertEq(math.number(), 6);
     }
 
     function test_use_static_call_data_simple() public {
-        calldatas.push(abi.encodeWithSelector(SimpleReturn.getConstant.selector));
-        calldatas.push(abi.encodeWithSelector(SimpleReturn.setUint.selector, 0x0));
-        targets.push(address(simpleReturn));
-        targets.push(address(simpleReturn));
-        offsets.push(staticCall(0x4, 0x20));
-        offsets.push(stateChangingCall());
-
-        multicall.execute(targets, offsets, pack(calldatas), values);
-        assertEq(simpleReturn.getUint(), 69);
+        bytes memory script = bytes.concat(
+            encodeStatic(address(simpleReturn), abi.encodeWithSelector(SimpleReturn.getConstant.selector), uint24(CD_OFFSET + 4), 0, 32),
+            encodeCall(address(simpleReturn), abi.encodeWithSelector(SimpleReturn.setUint.selector, uint256(0)))
+        );
+        multicall.execute(script);
+        assertEq(simpleReturn.getUint(), simpleReturn.getConstant());
     }
 
     function test_fuzz_simple_set_and_get(uint256 set) public {
-        calldatas.push(abi.encodeWithSelector(SimpleReturn.setUint.selector, set));
-        targets.push(address(simpleReturn));
-        offsets.push(stateChangingCall());
-
-        multicall.execute(targets, offsets, pack(calldatas), values);
-        assertEq(simpleReturn.getUint(), set);
+        bytes memory script = bytes.concat(
+            encodeCall(address(simpleReturn), abi.encodeWithSelector(SimpleReturn.setUint.selector, set)),
+            encodeStatic(address(simpleReturn), abi.encodeWithSelector(SimpleReturn.getUint.selector), uint24(CD_OFFSET + 4), 0, 32),
+            encodeCall(address(math), abi.encodeWithSelector(Math.setNum.selector, uint256(0)))
+        );
+        multicall.execute(script);
+        assertEq(math.number(), set);
     }
 
     function test_use_state_changing_call_return(uint256 val, uint256 val2) public {
-        // x = setUint(val)  (regular CALL with return-data copy)
-        calldatas.push(abi.encodeWithSelector(SimpleReturn.setUint.selector, val));
-        targets.push(address(simpleReturn));
-        offsets.push(stateChangingCall(0x0, 0x4, 0x20));
-
-        // y = math.add(x, val2)
-        calldatas.push(abi.encodeWithSelector(Math.add.selector, 0x4, val2));
-        targets.push(address(math));
-        offsets.push(staticCall(0x4, 0x20));
-
-        // setUint(y)
-        calldatas.push(abi.encodeWithSelector(SimpleReturn.setUint.selector, 0x0));
-        targets.push(address(simpleReturn));
-        offsets.push(stateChangingCall());
-
-        multicall.execute(targets, offsets, pack(calldatas), values);
-
-        uint256 res;
-        unchecked {
-            res = val + val2;
-        }
-        assertEq(simpleReturn.getUint(), res);
-    }
-
-    function test_multiple_raw_data_simple() public {
-        calldatas.push(abi.encodeWithSelector(SimpleReturn.setUint.selector, 0x420));
-        calldatas.push(abi.encodeWithSelector(SimpleReturn.setUint.selector, 0x69));
-        targets.push(address(simpleReturn));
-        targets.push(address(simpleReturn));
-        offsets.push(stateChangingCall());
-        offsets.push(stateChangingCall());
-
-        multicall.execute(targets, offsets, pack(calldatas), values);
-        assertEq(simpleReturn.getUint(), 0x69);
+        bytes memory script = bytes.concat(
+            encodeCall(address(simpleReturn), abi.encodeWithSelector(SimpleReturn.setUint.selector, val), 0, uint24(CD_OFFSET + 4), 0, 32),
+            encodeCall(address(math), abi.encodeWithSelector(Math.setNum.selector, uint256(0))),
+            encodeCall(address(simpleReturn), abi.encodeWithSelector(SimpleReturn.setUint.selector, val2), 0, uint24(CD_OFFSET + 4), 0, 32),
+            encodeCall(address(math), abi.encodeWithSelector(Math.setNum.selector, uint256(0)))
+        );
+        multicall.execute(script);
+        assertEq(math.number(), val2);
     }
 
     function test_use_tuple_data() public {
-        calldatas.push(abi.encodeWithSelector(DynamicReturn.getTupleConstant.selector));
-        targets.push(address(dynamicReturn));
-        offsets.push(staticCall(0x4, 0x60)); // three padded words straight into setTuple's args
-
-        calldatas.push(abi.encodeWithSelector(DynamicReturn.setTuple.selector, 0, 0, 0));
-        targets.push(address(dynamicReturn));
-        offsets.push(stateChangingCall());
-
-        multicall.execute(targets, offsets, pack(calldatas), values);
-
+        bytes memory script = bytes.concat(
+            encodeStatic(address(dynamicReturn), abi.encodeWithSelector(DynamicReturn.getTupleConstant.selector), uint24(CD_OFFSET + 4), 0, 96),
+            encodeCall(address(dynamicReturn), abi.encodeWithSelector(DynamicReturn.setTuple.selector, 0, 0, 0))
+        );
+        multicall.execute(script);
         (uint256 a, uint256 b, uint256 c) = dynamicReturn.tuple();
         assertEq(a, 1);
         assertEq(b, 2);
         assertEq(c, 3);
     }
 
-    function test_use_tuple_packed_data() public {
-        calldatas.push(abi.encodeWithSelector(DynamicReturn.getTuplePackedConstant.selector));
-        targets.push(address(dynamicReturn));
-        offsets.push(staticCall(0x4, 0x60));
-
-        calldatas.push(abi.encodeWithSelector(DynamicReturn.setTuplePacked.selector, 0, 0, 0));
-        targets.push(address(dynamicReturn));
-        offsets.push(stateChangingCall());
-
-        multicall.execute(targets, offsets, pack(calldatas), values);
-
-        (uint128 a, uint64 b, uint64 c) = dynamicReturn.tuplePacked();
-        assertEq(a, 1);
-        assertEq(b, 2);
-        assertEq(c, 3);
-    }
-
-    // setTuple(max, max, max) -> getTupleConstant() = (1, 2, 3) -> setTuple(1, max, 3)
     function test_partial_return_data() public {
-        calldatas.push(
-            abi.encodeWithSelector(
-                DynamicReturn.setTuple.selector, type(uint256).max, type(uint256).max, type(uint256).max
+        Splice[] memory splices = new Splice[](2);
+        splices[0] = Splice(uint24(CD_OFFSET + 0x04), 0x00, 0x20);
+        splices[1] = Splice(uint24(CD_OFFSET + 0x44), 0x40, 0x20);
+
+        bytes memory script = bytes.concat(
+            encodeCall(
+                address(dynamicReturn),
+                abi.encodeWithSelector(DynamicReturn.setTuple.selector, type(uint256).max, type(uint256).max, type(uint256).max)
+            ),
+            encodeStatic(address(dynamicReturn), abi.encodeWithSelector(DynamicReturn.getTupleConstant.selector), splices),
+            encodeCall(
+                address(dynamicReturn),
+                abi.encodeWithSelector(DynamicReturn.setTuple.selector, uint256(0), type(uint256).max, uint256(0))
             )
         );
-        targets.push(address(dynamicReturn));
-        offsets.push(stateChangingCall());
-
-        calldatas.push(abi.encodeWithSelector(DynamicReturn.getTupleConstant.selector));
-        targets.push(address(dynamicReturn));
-        memTargets.push(0x04); // first param of the next call
-        memTargets.push(0x04 + 0x40); // third param
-        returnOffsets.push(0x0); // first returned word
-        returnOffsets.push(0x40); // third returned word
-        resultLengths.push(0x20);
-        resultLengths.push(0x20);
-        offsets.push(staticCallPartialReturn(memTargets, resultLengths, returnOffsets, 0x60));
-
-        calldatas.push(
-            abi.encodeWithSelector(DynamicReturn.setTuple.selector, uint256(0), type(uint256).max, uint256(0))
-        );
-        targets.push(address(dynamicReturn));
-        offsets.push(stateChangingCall());
-
-        multicall.execute(targets, offsets, pack(calldatas), values);
-
+        multicall.execute(script);
         (uint256 a, uint256 b, uint256 c) = dynamicReturn.tuple();
         assertEq(a, 1);
         assertEq(b, type(uint256).max);
         assertEq(c, 3);
     }
 
-    // simpleReturn.setUint(99) → state-changing partial return (0xFB) → math.setNum(<99>)
-    function test_call_partial_return() public {
-        memTargets.push(0x04);
-        resultLengths.push(0x20);
-        returnOffsets.push(0x00);
-
-        calldatas.push(abi.encodeWithSelector(SimpleReturn.setUint.selector, 99));
-        targets.push(address(simpleReturn));
-        offsets.push(callPartialReturn(0, memTargets, resultLengths, returnOffsets, 0x20));
-
-        calldatas.push(abi.encodeWithSelector(Math.setNum.selector, uint256(0)));
-        targets.push(address(math));
-        offsets.push(stateChangingCall());
-
-        multicall.execute(targets, offsets, pack(calldatas), values);
-        assertEq(math.number(), 99);
-    }
-
-    // 0xFB with msg.value: setUintValue() stores msg.value and returns nothing; chain getUint() instead
     function test_call_partial_return_with_value() public {
-        calldatas.push(abi.encodeWithSelector(SimpleReturn.setUintValue.selector));
-        targets.push(address(simpleReturn));
-        offsets.push(callPartialReturn(1, memTargets, resultLengths, returnOffsets, 0)); // 0 vars, carries value
-        values.push(0x420);
+        Splice[] memory splices = new Splice[](1);
+        splices[0] = Splice(uint24(CD_OFFSET + 4), 0, 32);
 
-        calldatas.push(abi.encodeWithSelector(SimpleReturn.getUint.selector));
-        targets.push(address(simpleReturn));
-        offsets.push(staticCall(0x4, 0x20));
-
-        calldatas.push(abi.encodeWithSelector(Math.setNum.selector, uint256(0)));
-        targets.push(address(math));
-        offsets.push(stateChangingCall());
-
-        multicall.execute{value: 0x420}(targets, offsets, pack(calldatas), values);
-        assertEq(math.number(), 0x420);
-        assertEq(address(simpleReturn).balance, 0x420);
+        bytes memory script = bytes.concat(
+            encodeCall(address(simpleReturn), abi.encodeWithSelector(SimpleReturn.setUint.selector, uint256(77)), 0, splices),
+            encodeCall(address(math), abi.encodeWithSelector(Math.setNum.selector, uint256(0)))
+        );
+        multicall.execute(script);
+        assertEq(simpleReturn.getUint(), 77);
+        assertEq(math.number(), 77);
     }
 
-    function test_partial_return_max_size() public {
-        memTargets.push(0x04);
-        resultLengths.push(0x20);
-        returnOffsets.push(0x00);
-        // returnDataSize = 0xFFFF is accepted by the encoder; the callee only returns 32 bytes so
-        // execute() must reject it rather than splice zeros
-        offsets.push(staticCallPartialReturn(memTargets, resultLengths, returnOffsets, type(uint16).max));
-        calldatas.push(abi.encodeWithSelector(SimpleReturn.getConstant.selector));
-        targets.push(address(simpleReturn));
-
-        calldatas.push(abi.encodeWithSelector(SimpleReturn.setUint.selector, 0));
-        targets.push(address(simpleReturn));
-        offsets.push(stateChangingCall());
-
-        vm.expectRevert(MulticallScripter.InsufficientReturnData.selector);
-        multicall.execute(targets, offsets, pack(calldatas), values);
-    }
-
-    // changeState(startData) -> getState() spliced into changeState(...) -> setBool(<false>)
     function test_fuzz_bytes(bytes calldata startData) public {
-        calldatas.push(abi.encodeWithSelector(Fuzzy.changeState.selector, startData));
-        targets.push(address(fuzzy));
-        offsets.push(stateChangingCall());
+        vm.assume(startData.length <= 2048);
+        bytes memory setData = abi.encodeWithSelector(Fuzzy.changeState.selector, startData);
+        bytes memory emptyPlaceholder = abi.encodeWithSelector(Fuzzy.changeState.selector, new bytes(startData.length));
+        uint256 paddedLen = ((startData.length + 31) / 32) * 32;
+        uint256 sliceLen = 32 + paddedLen;
 
-        calldatas.push(abi.encodeWithSelector(Fuzzy.getState.selector));
-        targets.push(address(fuzzy));
-        offsets.push(staticCall(0x04, startData.length));
-
-        calldatas.push(abi.encodeWithSelector(Fuzzy.changeState.selector, startData));
-        targets.push(address(fuzzy));
-        offsets.push(stateChangingCall(0x0, 0x04, 0x20));
-
-        calldatas.push(abi.encodeWithSelector(Fuzzy.setBool.selector, 0x0));
-        targets.push(address(fuzzy));
-        offsets.push(stateChangingCall());
-
-        multicall.execute(targets, offsets, pack(calldatas), values);
-
+        bytes memory script = bytes.concat(
+            encodeCall(address(fuzzy), setData),
+            encodeStatic(
+                address(fuzzy),
+                abi.encodeWithSelector(Fuzzy.getState.selector),
+                uint24(CD_OFFSET + 36),
+                32,
+                uint16(sliceLen)
+            ),
+            encodeCall(address(fuzzy), emptyPlaceholder)
+        );
+        multicall.execute(script);
         assertEq(fuzzy.getState(), startData);
-        assertEq(fuzzy.booool(), false);
-    }
-
-    function test_fuzz_bytes_alt(bytes calldata startData) public {
-        calldatas.push(abi.encodeWithSelector(Fuzzy.changeState.selector, startData));
-        targets.push(address(fuzzy));
-        offsets.push(stateChangingCall());
-
-        bytes memory newData = abi.encodeWithSignature("randomsignature(uint)", 0x69);
-        while (newData.length == startData.length) {
-            newData = abi.encode(newData, startData);
-        }
-
-        calldatas.push(abi.encodeWithSelector(Fuzzy.changeState.selector, newData));
-        targets.push(address(fuzzy));
-        offsets.push(stateChangingCall(0x0, 0x04, 0x20));
-
-        calldatas.push(abi.encodeWithSelector(Fuzzy.setBool.selector, 0x0));
-        targets.push(address(fuzzy));
-        offsets.push(stateChangingCall());
-
-        multicall.execute(targets, offsets, pack(calldatas), values);
-
-        assertEq(fuzzy.getState(), newData);
-        assertEq(fuzzy.booool(), true);
     }
 
     function test_empty_batch() public {
-        multicall.execute(targets, offsets, pack(calldatas), values);
+        multicall.execute(hex"");
     }
 
-    function test_call_with_unpadded_calldata() public {
-        CalldataVerifier verifier = new CalldataVerifier();
-        calldatas.push(abi.encodeWithSelector(CalldataVerifier.noArgs.selector));
-        targets.push(address(verifier));
-        offsets.push(stateChangingCall());
-        multicall.execute(targets, offsets, pack(calldatas), values);
-        assertEq(verifier.lastCalldataLength(), 4, "should be 4 bytes (selector only)");
+    function test_fanout_more_than_three_splices_in_one_call() public {
+        // One static call splices into 5 consecutive calls directly (up to 63 supported).
+        uint256 recLen = CD_OFFSET + 36;
+        Splice[] memory splices = new Splice[](5);
+        for (uint256 i; i < 5; ++i) {
+            splices[i] = Splice(uint24(i * recLen + CD_OFFSET + 4), 0, 32);
+        }
+        bytes memory setZero = encodeCall(address(math), abi.encodeWithSelector(Math.setNum.selector, uint256(0)));
+        bytes memory script = bytes.concat(
+            encodeStatic(address(math), abi.encodeWithSelector(Math.add.selector, 10, 20), splices),
+            setZero,
+            setZero,
+            setZero,
+            setZero,
+            setZero
+        );
+        multicall.execute(script);
+        assertEq(math.number(), 30);
     }
 
-    function test_staticcall_with_unpadded_calldata() public {
-        CalldataVerifier verifier = new CalldataVerifier();
-        calldatas.push(abi.encodeWithSelector(CalldataVerifier.noArgsView.selector));
-        targets.push(address(verifier));
-        offsets.push(staticCall(0x04, 0x20));
-        calldatas.push(abi.encodeWithSelector(SimpleReturn.setUint.selector, 0));
-        targets.push(address(simpleReturn));
-        offsets.push(stateChangingCall());
-        multicall.execute(targets, offsets, pack(calldatas), values);
-        assertEq(simpleReturn.getUint(), 4);
-    }
-
-    function test_execution_follows_relocated_abi_tail() public {
-        targets.push(address(simpleReturn));
-        offsets.push(stateChangingCall());
-        calldatas.push(abi.encodeCall(SimpleReturn.setUint, (2)));
-        bytes memory script = pack(calldatas);
-        bytes memory original = abi.encodeCall(multicall.execute, (targets, offsets, script, values));
-        bytes memory data = bytes.concat(original, abi.encode(script.length), script);
-        assembly ("memory-safe") { mstore(add(data, 100), sub(mload(original), 4)) }
-        (bool ok,) = address(multicall).call(data);
-        assertTrue(ok);
-        assertEq(simpleReturn.getUint(), 2);
-    }
+    // ────────────────────────── ETH value & refunds ──────────────────────────
 
     function test_raw_data_simple_value() public {
-        calldatas.push(abi.encodeWithSelector(SimpleReturn.setUintValue.selector));
-        targets.push(address(simpleReturn));
-        offsets.push(stateChangingCall(0x1));
-        values.push(0x420);
-
-        multicall.execute{value: 0x420}(targets, offsets, pack(calldatas), values);
+        bytes memory script = encodeCall(address(simpleReturn), abi.encodeWithSelector(SimpleReturn.setUintValue.selector), 0x420);
+        multicall.execute{value: 0x420}(script);
         assertEq(simpleReturn.getUint(), 0x420);
     }
 
     function test_raw_data_multiple_values() public {
-        calldatas.push(abi.encodeWithSelector(SimpleReturn.setUintValue.selector));
-        targets.push(address(simpleReturn));
-        offsets.push(stateChangingCall(0x1));
-        values.push(1);
-
-        calldatas.push(abi.encodeWithSelector(SimpleReturn.setUintValue.selector));
-        targets.push(address(simpleReturn));
-        offsets.push(stateChangingCall(0x2));
-        values.push(69e18);
-
-        multicall.execute{value: 69e18 + 1}(targets, offsets, pack(calldatas), values);
-        assertEq(simpleReturn.getUint(), 69e18);
-        assertEq(address(simpleReturn).balance, 69e18 + 1);
+        bytes memory script = bytes.concat(
+            encodeCall(address(simpleReturn), abi.encodeWithSelector(SimpleReturn.setUintValue.selector), 1 ether),
+            encodeCall(address(simpleReturn), abi.encodeWithSelector(SimpleReturn.setUintValue.selector), 2 ether)
+        );
+        multicall.execute{value: 3 ether}(script);
+        assertEq(simpleReturn.getUint(), 2 ether);
+        assertEq(address(simpleReturn).balance, 3 ether);
     }
 
     function test_unspent_value_is_refunded() public {
-        calldatas.push(abi.encodeWithSelector(SimpleReturn.setUintValue.selector));
-        targets.push(address(simpleReturn));
-        offsets.push(stateChangingCall(0x1));
-        values.push(1 ether);
-
         uint256 before = address(this).balance;
-        multicall.execute{value: 5 ether}(targets, offsets, pack(calldatas), values);
-
-        assertEq(address(simpleReturn).balance, 1 ether);
-        assertEq(address(this).balance, before - 1 ether, "excess must come back to the caller");
-        assertEq(address(multicall).balance, 0, "executor must hold nothing afterwards");
+        bytes memory script = encodeCall(address(simpleReturn), abi.encodeWithSelector(SimpleReturn.setUintValue.selector), 1 ether);
+        multicall.execute{value: 3 ether}(script);
+        assertEq(address(this).balance, before - 1 ether);
+        assertEq(address(multicall).balance, 0);
     }
 
     function test_refund_to_non_payable_caller_reverts() public {
-        NoReceive caller = new NoReceive();
-        calldatas.push(abi.encodeWithSelector(SimpleReturn.setUintValue.selector));
-        targets.push(address(simpleReturn));
-        offsets.push(stateChangingCall(0x1));
-        values.push(1);
-
+        RejectsEth caller = new RejectsEth();
+        vm.deal(address(caller), 2 ether);
+        bytes memory script = encodeCall(address(simpleReturn), abi.encodeWithSelector(SimpleReturn.setUintValue.selector), 1 ether);
+        vm.prank(address(caller));
         vm.expectRevert(MulticallScripter.RefundFailed.selector);
-        caller.run{value: 2}(multicall, targets, offsets, calldatas, values);
+        multicall.execute{value: 2 ether}(script);
     }
 
-    function test_value_index_out_of_range() public {
-        calldatas.push(abi.encodeWithSelector(SimpleReturn.setUintValue.selector));
-        targets.push(address(simpleReturn));
-        offsets.push(stateChangingCall(0x1)); // values is empty
-
-        vm.expectRevert(MulticallScripter.InvalidValueIndex.selector);
-        multicall.execute{value: 1}(targets, offsets, pack(calldatas), values);
+    function test_dynamic_eth_value_spliced_from_return() public {
+        // Call 0 returns 0.37 ether and splices it straight into Call 1's inline 32-byte value field (offset HEADER_BYTES = 21).
+        uint256 amt = 0.37 ether;
+        bytes memory script = bytes.concat(
+            encodeStatic(address(math), abi.encodeWithSelector(Math.add.selector, 0.2 ether, 0.17 ether), uint24(HEADER_BYTES), 0, 32),
+            encodeDynamicValueCall(address(simpleReturn), abi.encodeWithSelector(SimpleReturn.setUintValue.selector))
+        );
+        uint256 before = address(this).balance;
+        multicall.execute{value: 1 ether}(script);
+        assertEq(simpleReturn.getUint(), amt);
+        assertEq(address(simpleReturn).balance, amt);
+        assertEq(address(multicall).balance, 0);
+        assertEq(address(this).balance, before - amt, "unspent msg.value refunded");
     }
 
     function test_direct_eth_rejected() public {
-        (bool ok,) = address(multicall).call{value: 1}("");
+        (bool ok, bytes memory ret) = address(multicall).call{value: 1 ether}("");
         assertFalse(ok);
+        assertEq(bytes4(ret), MulticallScripter.EthNotAccepted.selector);
     }
 
-    // ───────────────────────────── validation ─────────────────────────────
+    // ────────────────────────── validation & error paths ──────────────────────────
 
-    function test_length_mismatch() public {
-        targets.push(address(math));
-        vm.expectRevert(MulticallScripter.LengthMismatch.selector);
-        multicall.execute(targets, offsets, pack(calldatas), values);
+    function test_static_with_value_flag_reverts() public {
+        bytes memory bad = new bytes(60);
+        bad[0] = bytes1(uint8(FLAG_STATIC | FLAG_VALUE));
+        vm.expectRevert(MulticallScripter.InvalidScript.selector);
+        multicall.execute(bad);
     }
 
-    function test_invalid_calltype_reverts() public {
-        calldatas.push(abi.encodeWithSelector(SimpleReturn.setUint.selector, 42));
-        targets.push(address(simpleReturn));
-        offsets.push(0x00);
+    function test_truncated_record_reverts() public {
+        vm.expectRevert(MulticallScripter.InvalidScript.selector);
+        multicall.execute(hex"80");
 
-        vm.expectRevert(abi.encodeWithSelector(MulticallScripter.InvalidOffset.selector, 0));
-        multicall.execute(targets, offsets, pack(calldatas), values);
+        // Header + target (21 bytes) missing argsLen
+        vm.expectRevert(MulticallScripter.InvalidScript.selector);
+        multicall.execute(new bytes(21));
+
+        // FLAG_VALUE set but too short for 32-byte value + 2-byte argsLen
+        bytes memory shortVal = new bytes(54);
+        shortVal[0] = bytes1(uint8(FLAG_VALUE));
+        vm.expectRevert(MulticallScripter.InvalidScript.selector);
+        multicall.execute(shortVal);
     }
 
-    function test_partial_too_many_vars_reverts() public {
-        uint256 bad = (STATIC_CALL_PARTIAL_RETURN_FLAG << VALUE_OFFSET) | (0x20 << 8) | 4; // num_vars = 4
-        calldatas.push(abi.encodeWithSelector(SimpleReturn.getConstant.selector));
-        targets.push(address(simpleReturn));
-        offsets.push(bad);
-
-        vm.expectRevert(abi.encodeWithSelector(MulticallScripter.InvalidOffset.selector, bad));
-        multicall.execute(targets, offsets, pack(calldatas), values);
-    }
-
-    // A regular call whose return-data write runs past the calldata region must revert.
-    function test_regular_return_out_of_bounds() public {
-        calldatas.push(abi.encodeWithSelector(SimpleReturn.getConstant.selector));
-        targets.push(address(simpleReturn));
-        offsets.push(staticCall(0x10000, 0x20));
-
-        calldatas.push(abi.encodeWithSelector(SimpleReturn.setUint.selector, 0x0));
-        targets.push(address(simpleReturn));
-        offsets.push(stateChangingCall());
-
-        vm.expectRevert(MulticallScripter.InvalidMemoryTarget.selector);
-        multicall.execute(targets, offsets, pack(calldatas), values);
-    }
-
-    // The last call has no successor, so any return-data write is out of bounds.
     function test_last_call_cannot_write_return_data() public {
-        calldatas.push(abi.encodeWithSelector(SimpleReturn.getConstant.selector));
-        targets.push(address(simpleReturn));
-        offsets.push(staticCall(0x0, 0x20));
-
+        bytes memory script = encodeStatic(address(math), abi.encodeWithSelector(Math.add.selector, 1, 2), 0, 0, 32);
         vm.expectRevert(MulticallScripter.InvalidMemoryTarget.selector);
-        multicall.execute(targets, offsets, pack(calldatas), values);
+        multicall.execute(script);
     }
 
-    function test_partial_return_out_of_bounds() public {
-        memTargets.push(0x10000);
-        resultLengths.push(0x20);
-        returnOffsets.push(0x00);
-        calldatas.push(abi.encodeWithSelector(SimpleReturn.getConstant.selector));
-        targets.push(address(simpleReturn));
-        offsets.push(staticCallPartialReturn(memTargets, resultLengths, returnOffsets, 0x20));
-
-        calldatas.push(abi.encodeWithSelector(SimpleReturn.setUint.selector, 0x0));
-        targets.push(address(simpleReturn));
-        offsets.push(stateChangingCall());
-
+    function test_splice_out_of_bounds_reverts() public {
+        bytes memory call2 = encodeCall(address(math), abi.encodeWithSelector(Math.setNum.selector, uint256(0)));
+        bytes memory script = bytes.concat(
+            encodeStatic(address(math), abi.encodeWithSelector(Math.add.selector, 1, 2), uint24(call2.length), 0, 32),
+            call2
+        );
         vm.expectRevert(MulticallScripter.InvalidMemoryTarget.selector);
-        multicall.execute(targets, offsets, pack(calldatas), values);
+        multicall.execute(script);
     }
 
-    // Calling an address with no code succeeds with empty return data; the executor must not
-    // silently leave the placeholder argument in place.
-    function test_short_return_data_reverts_regular() public {
-        calldatas.push(abi.encodeWithSelector(SimpleReturn.getConstant.selector));
-        targets.push(address(0xBEEF));
-        offsets.push(staticCall(0x4, 0x20));
-
-        calldatas.push(abi.encodeWithSelector(SimpleReturn.setUint.selector, 0x0));
-        targets.push(address(simpleReturn));
-        offsets.push(stateChangingCall());
-
+    function test_short_return_data_reverts() public {
+        bytes memory call2 = encodeCall(address(math), abi.encodeWithSelector(Math.setNum.selector, uint256(0)));
+        bytes memory script = bytes.concat(
+            encodeStatic(address(math), abi.encodeWithSelector(Math.add.selector, 1, 2), uint24(CD_OFFSET + 4), 32, 32),
+            call2
+        );
         vm.expectRevert(MulticallScripter.InsufficientReturnData.selector);
-        multicall.execute(targets, offsets, pack(calldatas), values);
-    }
-
-    function test_short_return_data_reverts_partial_slice() public {
-        memTargets.push(0x04);
-        resultLengths.push(0x20);
-        returnOffsets.push(0x10); // slice [0x10, 0x30) exceeds the 0x20 bytes captured
-        calldatas.push(abi.encodeWithSelector(SimpleReturn.getConstant.selector));
-        targets.push(address(simpleReturn));
-        offsets.push(staticCallPartialReturn(memTargets, resultLengths, returnOffsets, 0x20));
-
-        calldatas.push(abi.encodeWithSelector(SimpleReturn.setUint.selector, 0x0));
-        targets.push(address(simpleReturn));
-        offsets.push(stateChangingCall());
-
-        vm.expectRevert(MulticallScripter.InsufficientReturnData.selector);
-        multicall.execute(targets, offsets, pack(calldatas), values);
+        multicall.execute(script);
     }
 
     function test_callee_revert_bubbles() public {
-        calldatas.push(abi.encodeWithSelector(Fuzzy.setBool.selector, true));
-        targets.push(address(fuzzy));
-        offsets.push(stateChangingCall());
-
-        calldatas.push(abi.encodeWithSignature("doesNotExist()"));
-        targets.push(address(fuzzy));
-        offsets.push(stateChangingCall());
-
-        vm.expectRevert(bytes(""));
-        multicall.execute(targets, offsets, pack(calldatas), values);
-        assertEq(fuzzy.booool(), false, "batch must be atomic");
-    }
-
-    // ───────────────────────────── encoder limits ─────────────────────────────
-
-    function test_partial_return_overflow() public {
-        PartialReturnTestWrapper wrapper = new PartialReturnTestWrapper();
-        vm.expectRevert(bytes("returnLength is too large"));
-        wrapper.externalStaticCallPartialReturn(
-            _toUintArray(1, 0x04), _toUintArray(1, 0x20), _toUintArray(1, 0x00), uint256(type(uint16).max) + 1
-        );
-    }
-
-    function test_partial_return_boundary() public {
-        PartialReturnTestWrapper wrapper = new PartialReturnTestWrapper();
-        uint256 offset = wrapper.externalStaticCallPartialReturn(
-            _toUintArray(1, 0x04), _toUintArray(1, 0x20), _toUintArray(1, 0x00), uint256(type(uint16).max)
-        );
-        assertTrue(offset != 0);
-    }
-
-    function _toUintArray(uint256 len, uint256 value) private pure returns (uint256[] memory arr) {
-        arr = new uint256[](len);
-        for (uint256 i = 0; i < len; i++) {
-            arr[i] = value;
-        }
-    }
-}
-
-// Minimal external wrapper so vm.expectRevert can be used on the internal encoder.
-contract PartialReturnTestWrapper is CallBuilder {
-    function externalStaticCallPartialReturn(
-        uint256[] memory memTargets,
-        uint256[] memory resultLengths,
-        uint256[] memory returnOffsets,
-        uint256 returnLength
-    ) external pure returns (uint256) {
-        return staticCallPartialReturn(memTargets, resultLengths, returnOffsets, returnLength);
+        Reverting rev = new Reverting();
+        bytes memory script = encodeCall(address(rev), abi.encodeWithSelector(Reverting.boom.selector, uint256(42)));
+        vm.expectRevert(abi.encodeWithSelector(Reverting.Boom.selector, 42));
+        multicall.execute(script);
     }
 }

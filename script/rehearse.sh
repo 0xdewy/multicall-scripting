@@ -55,7 +55,7 @@ DEPLOY_7702=true EXPECTED_CHAIN_ID=31337 script/deploy.sh "$FORK_LOCAL" --rpc-ti
 DEPLOY_7702=true EXPECTED_CHAIN_ID=31337 script/deploy.sh "$FORK_LOCAL" --rpc-timeout 30 --sender "$FORK_SENDER" --unlocked --broadcast
 echo '[2/5] Running protocol and EIP-7702 rehearsal'
 bun js/test/mainnet.js "$FORK_LOCAL"
-ENSO_DELEGATE=$(bun -e 'import {ENSO_COMPATIBILITY} from "./js/test/enso-decoder.js"; process.stdout.write(ENSO_COMPATIBILITY.eip7702Implementation)')
+ENSO_DELEGATE=$(bun -e 'import {ENSO_COMPATIBILITY} from "./js/enso.js"; process.stdout.write(ENSO_COMPATIBILITY.delegateImplementation)')
 if [[ "${SKIP_ENSO:-}" == 1 ]]; then
   echo '[3/5] SKIP Enso parity tests (SKIP_ENSO=1)'
   echo '[4/5] SKIP Enso live parity tests (SKIP_ENSO=1)'

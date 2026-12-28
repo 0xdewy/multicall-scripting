@@ -9,7 +9,7 @@ import {
 import { privateKeyToAccount } from "viem/accounts";
 import {
     ENSO_COMPATIBILITY, decodeEnsoDelegateRoute, verifyEnsoCompatibility,
-} from "./enso-decoder.js";
+} from "../enso.js";
 
 const rpc = process.argv[2];
 if (!rpc) throw new Error("Usage: bun js/test/enso-differential.js ANVIL_FORK_RPC");
@@ -50,7 +50,7 @@ async function compareFanout(fanout) {
     const state = [word(amount), addressWord(account.address), "0x", addressWord(receiver)];
     const data = encodeFunctionData({abi: shortcutAbi, functionName: "executeShortcut", args: [zero, zero, commands, state]});
     const route = {tx: {from: account.address, to: account.address, data, value: amount.toString()}};
-    const {batch, value} = decodeEnsoDelegateRoute(route, {caller: account.address});
+    const {script, value} = decodeEnsoDelegateRoute(route, {caller: account.address});
 
     const snapshot = await client.request({method: "evm_snapshot"});
     const before = await client.readContract({address: weth, abi: erc20, functionName: "balanceOf", args: [receiver]});
@@ -65,7 +65,7 @@ async function compareFanout(fanout) {
     const scripterBefore = await client.readContract({address: weth, abi: erc20, functionName: "balanceOf", args: [receiver]});
     const scripterReceipt = await client.waitForTransactionReceipt({hash: await wallet.writeContract({
         address: account.address, abi: artifact.abi, functionName: "execute",
-        args: [batch.targets, batch.offsets, batch.calldatas, batch.msgValues], value, gas: 3_000_000n, chain: null,
+        args: [script], value, gas: 3_000_000n, chain: null,
     })});
     assert.equal(scripterReceipt.status, "success");
     const scripterReceived = await client.readContract({address: weth, abi: erc20, functionName: "balanceOf", args: [receiver]}) - scripterBefore;

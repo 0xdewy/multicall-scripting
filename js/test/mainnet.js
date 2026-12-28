@@ -31,7 +31,7 @@ for (const name of ["MulticallScripter", "MulticallScripterReadOnly", "SevenSeve
     contracts[name] = {address, abi: art.abi, codeHash: keccak256(art.deployedBytecode.object)};
 }
 const writer = contracts.MulticallScripter, reader = contracts.MulticallScripterReadOnly, delegate = contracts.SevenSevenZeroTwoCaller;
-const args = b => [b.targets, b.offsets, b.calldatas, b.msgValues];
+const args = s => [s];
 const read = (address, abi, functionName, args=[]) => client.readContract({address, abi, functionName, args});
 const balance = (token, owner) => read(token, ERC20, "balanceOf", [owner]);
 const allowanceABI = parseAbi(["function allowance(address,address) view returns (uint256)"]);
@@ -145,7 +145,7 @@ assert.equal(staleReplay.status, "reverted");
 await client.simulateContract({address: account.address, abi: delegate.abi, functionName: "executeWithSignature",
     args: [...args(selfBatch), deadline, pendingSignature], account: recipient});
 // Cancel the still-unused pending signature by consuming its nonce with an empty signed batch.
-const empty = [[], [], "0x", []];
+const empty = ["0x"];
 const cancelDigest = await read(account.address, delegate.abi, "hashExecute", [...empty, pendingNonce, deadline]);
 const cancelSignature = await account.sign({hash: cancelDigest});
 const canceled = await client.waitForTransactionReceipt({hash: await relayer.sendTransaction({

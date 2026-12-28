@@ -5,7 +5,7 @@ import {MulticallScripter} from "./MulticallScripter.sol";
 
 /// @title SevenSevenZeroTwoCaller
 /// @notice EIP-7702 delegate: an EOA that designates this code can run a MulticallScripter batch
-/// as itself — its own balance, allowances and msg.sender — with return-value chaining.
+/// as itself (its own balance, allowances and msg.sender) with return-value chaining.
 ///
 /// Two entry points, both authorised by the EOA's own key and nothing else:
 ///  - `execute`: the EOA sends a transaction to itself (msg.sender == address(this)).
@@ -33,8 +33,8 @@ contract SevenSevenZeroTwoCaller is MulticallScripter {
     bytes32 private constant DOMAIN_TYPEHASH =
         keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
     bytes32 private constant NAME_HASH = keccak256("MulticallScripter7702");
-    bytes32 private constant VERSION_HASH = keccak256("3");
-    bytes32 public constant EXECUTE_TYPEHASH = keccak256("Execute(bytes32 batchHash,uint256 nonce,uint256 deadline)");
+    bytes32 private constant VERSION_HASH = keccak256("4");
+    bytes32 public constant EXECUTE_TYPEHASH = keccak256("Execute(bytes32 scriptHash,uint256 nonce,uint256 deadline)");
 
     // ERC-7201: keccak256(abi.encode(uint256(keccak256(namespace)) - 1)) & ~bytes32(uint256(0xff)).
     // Namespace: multicall-scripting.7702.nonce. Avoid collisions with other delegates' slot zero.
@@ -81,26 +81,17 @@ contract SevenSevenZeroTwoCaller is MulticallScripter {
     }
 
     /// @notice Run a batch as this account. Only the account itself may call (EOA self-call).
-    function execute(
-        address[] calldata targets,
-        uint256[] calldata offsets,
-        bytes calldata calldatas,
-        uint256[] calldata values
-    ) public payable override {
+    function execute(bytes calldata script) public payable override {
         if (msg.sender != address(this)) revert Unauthorized();
-        super.execute(targets, offsets, calldatas, values);
+        super.execute(script);
     }
 
     /// @notice Run a batch that this account signed. Callable by anyone before `deadline`.
-    /// @dev The signature covers the decoded targets, offsets, packed calldata and values.
-    /// Re-encoding those same inputs is harmless; changing any input invalidates the signature.
-    /// Each signature is usable exactly once. Domain version 3 separates the namespaced nonce
-    /// from earlier releases' slot-zero nonce. Removing delegation does not cancel signatures.
+    /// @dev The signature covers the entire packed `script` buffer. Each signature is usable
+    /// exactly once. Domain version 4 separates the 1-arg packed script format from earlier
+    /// releases. Removing delegation does not cancel signatures.
     function executeWithSignature(
-        address[] calldata targets,
-        uint256[] calldata offsets,
-        bytes calldata calldatas,
-        uint256[] calldata values,
+        bytes calldata script,
         uint256 deadline,
         bytes calldata signature
     ) external payable {
@@ -108,22 +99,18 @@ contract SevenSevenZeroTwoCaller is MulticallScripter {
         uint256 currentNonce = nonce();
         uint256 nextNonce = currentNonce + 1;
         assembly ("memory-safe") { sstore(NONCE_SLOT, nextNonce) }
-        bytes32 digest = hashExecute(targets, offsets, calldatas, values, currentNonce, deadline);
+        bytes32 digest = hashExecute(script, currentNonce, deadline);
         if (_recover(digest, signature) != address(this)) revert InvalidSignature();
-        super.execute(targets, offsets, calldatas, values);
+        super.execute(script);
     }
 
     /// @notice EIP-712 digest a signer must sign for `executeWithSignature`.
     function hashExecute(
-        address[] calldata targets,
-        uint256[] calldata offsets,
-        bytes calldata calldatas,
-        uint256[] calldata values,
+        bytes calldata script,
         uint256 nonce_,
         uint256 deadline
     ) public view returns (bytes32) {
-        bytes32 batchHash = keccak256(abi.encode(targets, offsets, calldatas, values));
-        bytes32 structHash = keccak256(abi.encode(EXECUTE_TYPEHASH, batchHash, nonce_, deadline));
+        bytes32 structHash = keccak256(abi.encode(EXECUTE_TYPEHASH, keccak256(script), nonce_, deadline));
         return keccak256(abi.encodePacked("\x19\x01", domainSeparator(), structHash));
     }
 

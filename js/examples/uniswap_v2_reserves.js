@@ -80,10 +80,7 @@ builder.addCall(UNISWAP_V2_PAIR_ABI, PAIR_ADDRESS, "swap", [
   "0x",        // empty bytes (no flash loan callback)
 ]);
 
-const { targets, offsets, calldatas, msgValues } = builder.build();
+const script = builder.build();
 
-console.log("Swap calldata (read reserves → compute amountOut → swap, atomic):");
-console.log("  targets:   ", targets);
-console.log("  offsets:   ", offsets.map(o => "0x" + o.toString(16)));
-console.log("  calldatas: ", calldatas);
-console.log("  msgValues: ", msgValues);
+console.log("Swap calldata (read reserves -> compute amountOut -> swap, atomic):");
+console.log("  script:", script);

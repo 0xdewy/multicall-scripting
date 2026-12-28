@@ -7,8 +7,8 @@ import {
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import {
-    ENSO_COMPATIBILITY, decodeEnsoDelegateRoute, verifyEnsoCompatibility,
-} from "./enso-decoder.js";
+    ENSO_COMPATIBILITY, translateEnsoRoute, verifyEnsoCompatibility,
+} from "../enso.js";
 import {ETH, LIVE_ENSO_CORPUS} from "./enso-corpus.js";
 
 const rpc = process.argv[2];
@@ -82,20 +82,22 @@ async function compare(label, outputToken, response, required) {
     const txBytes = (response.tx?.data?.length - 2) / 2;
     let translated;
     try {
-        translated = decodeEnsoDelegateRoute(response, {caller: account.address});
+        translated = translateEnsoRoute(response, {caller: account.address});
     } catch (error) {
         const message = `LIMIT ${label}: ${routeSteps} route steps; ${txBytes} tx bytes; ${error.message}`;
         if (required) throw new Error(message);
         console.log(message);
         return null;
     }
-    const {batch, value, commandCount, relayCount} = translated;
+    const {script, value, commandCount, relayCount} = translated;
+    const pinnedTimestamp = Number((await client.getBlock()).timestamp) + 12;
     const snapshot = await client.request({method: "evm_snapshot"});
     let ensoGas = 0n;
     let ensoReceived;
     let ensoInput;
     try {
         await client.request({method: "anvil_setCode", params: [account.address, `0xef0100${ENSO_EIP7702.slice(2)}`]});
+        await client.request({method: "evm_setNextBlockTimestamp", params: [pinnedTimestamp]});
         const ensoEthBefore = await client.getBalance({address: account.address});
         const before = await client.readContract({address: outputToken, abi: erc20, functionName: "balanceOf", args: [receiver]});
         let ensoFees = 0n;
@@ -123,11 +125,12 @@ async function compare(label, outputToken, response, required) {
         assert.equal(await client.request({method: "evm_revert", params: [snapshot]}), true);
     }
 
+    await client.request({method: "evm_setNextBlockTimestamp", params: [pinnedTimestamp]});
     const scripterBefore = await client.readContract({address: outputToken, abi: erc20, functionName: "balanceOf", args: [receiver]});
     const scripterEthBefore = await client.getBalance({address: account.address});
     const receipt = await client.waitForTransactionReceipt({hash: await wallet.writeContract({
         address: account.address, abi: artifact.abi, functionName: "execute",
-        args: [batch.targets, batch.offsets, batch.calldatas, batch.msgValues],
+        args: [script],
         value, gas: 20_000_000n, chain: null,
     })});
     assert.equal(receipt.status, "success");
@@ -142,10 +145,11 @@ async function compare(label, outputToken, response, required) {
     assert.equal(scripterInput, ensoInput, `${label}: Scripter ETH spend must match Enso VM`);
     assert.ok(received >= minimum, `${label}: output ${received} below minimum ${minimum}`);
     assert.ok(scripterInput <= amountIn, `${label}: input ${scripterInput} above ${amountIn}`);
+    const scriptBytes = (script.length - 2) / 2;
     const delta = receipt.gasUsed - ensoGas;
     const percent = Number(delta * 10_000n / ensoGas) / 100;
-    console.log(`PASS ${label}: ${routeSteps} route steps; ${commandCount} calls (${relayCount} relays); ${txBytes} tx bytes; Enso VM ${ensoGas} gas; Scripter ${receipt.gasUsed} gas; ${delta} (${percent}%); output ${received}`);
-    return {label, commandCount, txBytes, ensoGas, scripterGas: receipt.gasUsed};
+    console.log(`PASS ${label}: ${routeSteps} route steps; ${commandCount} calls (${relayCount} relays); Enso ${txBytes}B -> Scripter ${scriptBytes}B; Enso VM ${ensoGas} gas; Scripter ${receipt.gasUsed} gas; ${delta} (${percent}%); output ${received}`);
+    return {label, commandCount, txBytes, scriptBytes, ensoGas, scripterGas: receipt.gasUsed};
 }
 
 const results = [];
@@ -163,6 +167,7 @@ for (const testCase of LIVE_ENSO_CORPUS) {
     }
     const result = await compare(testCase.label, output, response, testCase.required ?? false);
     if (result) results.push(result);
+    await new Promise((r) => setTimeout(r, 1250));
 }
 assert.ok(results.length > 0, "no Enso route was translated and executed");
 const largest = results.reduce((a, b) => b.commandCount > a.commandCount ? b : a);

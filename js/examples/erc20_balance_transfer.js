@@ -45,15 +45,12 @@ const balance = builder.addCall(ERC20_ABI, TOKEN_ADDRESS, "balanceOf", [SENDER])
 // Step 2: transfer that exact balance — `balance` is wired at execution time
 builder.addCall(ERC20_ABI, TOKEN_ADDRESS, "transfer", [RECIPIENT, balance]);
 
-// build() produces the four inputs expected by MulticallScripter.execute()
-const { targets, offsets, calldatas, msgValues } = builder.build();
+// build() produces the packed `bytes script` expected by MulticallScripter.execute(script)
+const script = builder.build();
 
-console.log("Calldata ready to submit to MulticallScripter.execute():");
-console.log("  targets:   ", targets);
-console.log("  offsets:   ", offsets.map(o => "0x" + o.toString(16)));
-console.log("  calldatas: ", calldatas);
-console.log("  msgValues: ", msgValues);
+console.log("Calldata ready to submit to MulticallScripter.execute(script):");
+console.log("  script:", script);
 
 // To actually execute, call:
-//   await multicallScripter.execute(targets, offsets, calldatas, msgValues)
+//   await multicallScripter.execute(script)
 // where multicallScripter is a viem contract instance pointing to the deployed MulticallScripter.

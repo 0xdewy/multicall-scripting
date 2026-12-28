@@ -1,6 +1,5 @@
-// TransactionBuilder — builds the (targets, offsets, calldatas, msgValues) inputs that
-// MulticallScripter.execute() expects, wiring return values of earlier calls into the calldata of
-// later ones.
+// TransactionBuilder — builds the packed `bytes script` input that MulticallScripter.execute()
+// expects, wiring return values of earlier calls into the calldata or ETH value of later ones.
 //
 // Every position the builder emits is derived from the real ABI encoding: return-data offsets from
 // the canonical layout of the producing function's outputs, calldata targets by reading the head
@@ -9,13 +8,16 @@
 
 import { encodeFunctionData, getAbiItem } from "viem";
 import {
-    STATIC_CALL_FLAG,
-    CALL_FLAG,
-    PARTIAL_RETURN_VARS,
-    staticCall,
-    stateChangingCall,
-    staticCallPartialReturn,
-    callPartialReturn,
+    HEADER_BYTES,
+    VALUE_BYTES,
+    ARGS_LEN_BYTES,
+    SPLICE_BYTES,
+    MAX_SPLICES,
+    MAX_ARGS_LEN,
+    MAX_SPLICE_DEST,
+    MAX_SPLICE_SRC,
+    MAX_SPLICE_LEN,
+    encodeScript,
 } from "./encoding.js";
 
 export * from "./encoding.js";
@@ -23,8 +25,6 @@ export * from "./encoding.js";
 const SELECTOR_SIZE = 4;
 const WORD = 32;
 const pad32 = (n) => Math.ceil(n / WORD) * WORD;
-// bytes a call occupies in the executor's calldata region: [length word][data padded to 32]
-const regionSize = (calldataHex) => WORD + pad32((calldataHex.length - 2) / 2);
 
 function parseInteger(value, errorMessage) {
     if (!["bigint", "string", "number"].includes(typeof value)
@@ -134,8 +134,7 @@ function bindOwner(value, owner) {
     return value;
 }
 
-
-/** A reference to (a slice of) a previous call's return data. Pass it as an argument to a later addCall. */
+/** A reference to (a slice of) a previous call's return data. Pass it as an argument or msgValue to a later addCall. */
 export class Descriptor {
     constructor(fields) {
         Object.assign(this, fields);
@@ -151,7 +150,7 @@ export class Descriptor {
         if (!this.isDynamic) throw new Error(`${this.type} is static; with_length() is only for bytes, string and T[] return values`);
         if (!Number.isSafeInteger(n) || n < 0) throw new Error(`${this.type} length must be a non-negative integer`);
         const size = this.elementParam ? WORD + n * staticSize(this.elementParam) : WORD + pad32(n);
-        if (this.offset + size > 0xFFFF) throw new Error("returnDataSize is too large");
+        if (this.offset > MAX_SPLICE_SRC || size > MAX_SPLICE_LEN) throw new Error("returnDataSize is too large");
         this.length = n;
         this.requiresLength = false;
         this.size = size;
@@ -283,46 +282,30 @@ function prepare(value, param) {
 
 // =============================== Builder ===============================
 
-// A producer's return-data slices, with slices that are contiguous in both the return data and
-// the destination merged into one copy (e.g. a struct or fixed array passed whole).
-function mergeSlices(call) {
-    const slices = call.memTargets
-        .map((memTarget, j) => ({ memTarget, size: call.resultLengths[j], offset: call.returnOffsets[j] }))
-        .sort((a, b) => a.offset - b.offset || a.memTarget - b.memTarget);
+// Merge slices targeting contiguous bytes of the same consumer/kind from contiguous returndata.
+function mergeLogicalSplices(splices) {
+    const sorted = [...splices].sort((a, b) =>
+        a.consumer - b.consumer
+        || (a.kind === b.kind ? 0 : a.kind < b.kind ? -1 : 1)
+        || a.src - b.src
+        || a.targetOffset - b.targetOffset,
+    );
     const merged = [];
-    for (const slice of slices) {
+    for (const s of sorted) {
         const last = merged[merged.length - 1];
-        if (last && last.offset + last.size === slice.offset && last.memTarget + last.size === slice.memTarget) {
-            last.size += slice.size;
+        if (last
+            && last.consumer === s.consumer
+            && last.kind === s.kind
+            && last.src + last.len === s.src
+            && last.targetOffset + last.len === s.targetOffset
+            && last.len + s.len <= MAX_SPLICE_LEN) {
+            last.len += s.len;
         } else {
-            merged.push({ ...slice });
+            merged.push({ ...s });
         }
     }
     return merged;
 }
-
-// Offset word for call #i. Throws if its return-data slices cannot be encoded.
-function encodeOffset(call, i, msgValueIndex) {
-    const isStatic = Number(call.calltype_flag) === Number(STATIC_CALL_FLAG);
-    if (!isStatic && Number(call.calltype_flag) !== Number(CALL_FLAG)) {
-        throw new Error(`Call #${i}: Invalid calltype flag: ${call.calltype_flag}`);
-    }
-    const slices = mergeSlices(call);
-    if (slices.length === 0) return isStatic ? staticCall(0, 0) : stateChangingCall(msgValueIndex);
-    // One slice from the start of the return data: the regular layout has the call write it in
-    // place (cheaper than a partial copy, and not limited to 64 KiB).
-    if (slices.length === 1 && slices[0].offset === 0) {
-        const { memTarget, size } = slices[0];
-        return isStatic ? staticCall(memTarget, size) : stateChangingCall(msgValueIndex, memTarget, size);
-    }
-    if (slices.length > PARTIAL_RETURN_VARS) {
-        throw new Error(`Call #${i}: Too many variables (${slices.length}) from one call; at most ${PARTIAL_RETURN_VARS} return-value slices can be used per call`);
-    }
-    const returnDataSize = Math.max(...slices.map(({ offset, size }) => offset + size));
-    const fields = [slices.map((x) => x.memTarget), slices.map((x) => x.size), slices.map((x) => x.offset), returnDataSize];
-    return isStatic ? staticCallPartialReturn(...fields) : callPartialReturn(msgValueIndex, ...fields);
-}
-
 
 export class TransactionBuilder {
     constructor() {
@@ -332,7 +315,7 @@ export class TransactionBuilder {
     /**
      * Append a call. Returns descriptor(s) for its return value(s): a single descriptor, an array
      * of them (one per output; a sole tuple output is also exposed by field name), a T[] proxy, or
-     * a struct object. Pass descriptors as arguments to later calls to chain them.
+     * a struct object. Pass descriptors as arguments or msgValue to later calls to chain them.
      */
     addCall(abi, target, functionName, args, msgValue = 0n) {
         if (abi.filter(item => item.type === "function" && item.name === functionName).length > 1) {
@@ -344,10 +327,19 @@ export class TransactionBuilder {
             throw new Error(`Argument count mismatch: ${args.length} vs ${fn.inputs.length}`);
         }
         const isStatic = fn.stateMutability === "view" || fn.stateMutability === "pure";
-        msgValue = uint256(msgValue, "msg.value");
-        if (isStatic && msgValue > 0n) throw new Error(`${functionName} is ${fn.stateMutability}; it cannot receive msg.value`);
+        const isDynamicValue = msgValue instanceof Descriptor;
+        if (isDynamicValue) {
+            if (isStatic) throw new Error(`${functionName} is ${fn.stateMutability}; it cannot receive msg.value`);
+            if (msgValue.isDynamic || msgValue.size !== WORD) {
+                throw new Error(`Cannot pass ${msgValue.type} return value as msg.value; expected a 32-byte scalar`);
+            }
+        } else {
+            msgValue = uint256(msgValue, "msg.value");
+            if (isStatic && msgValue > 0n) throw new Error(`${functionName} is ${fn.stateMutability}; it cannot receive msg.value`);
+        }
 
         const refs = [];
+        if (isDynamicValue) refs.push({ descriptor: msgValue, path: null });
         args.forEach((arg, i) => findDescriptors(arg, [i], refs));
         for (const { descriptor } of refs) {
             const owner = descriptorOwners.get(descriptor);
@@ -360,46 +352,53 @@ export class TransactionBuilder {
                 || ![descriptor.offset, descriptor.size].every(n => Number.isSafeInteger(n) && n >= 0)) {
                 throw new Error("Invalid return reference");
             }
+            if (descriptor.offset > MAX_SPLICE_SRC || descriptor.size > MAX_SPLICE_LEN) {
+                throw new Error("returnDataSize is too large");
+            }
         }
 
-        const fnCalldata = encodeFunctionData({ abi, functionName, args: args.map((arg, i) => prepare(arg, fn.inputs[i])) });
+        const calldata = encodeFunctionData({ abi, functionName, args: args.map((arg, i) => prepare(arg, fn.inputs[i])) });
+        if ((calldata.length - 2) / 2 > MAX_ARGS_LEN) {
+            throw new Error(`Calldata for ${functionName} exceeds ${MAX_ARGS_LEN} bytes`);
+        }
 
-        // Resolve every position before recording any splice, so a failed addCall is retryable.
+        const consumer = this.calls.length;
         const patches = refs.map(({ descriptor, path }) => ({
-            descriptor,
-            target: this.calls.slice(descriptor.callIndex + 1).reduce((n, c) => n + regionSize(c.fnCalldata), 0)
-                + locate(fn.inputs, SELECTOR_SIZE, path, fnCalldata),
+            producer: descriptor.callIndex,
+            splice: {
+                consumer,
+                kind: path === null ? "value" : "arg",
+                targetOffset: path === null ? 0 : locate(fn.inputs, SELECTOR_SIZE, path, calldata),
+                src: descriptor.offset,
+                len: descriptor.size,
+            },
         }));
-        // Check every producer can still encode its slices, so the builder never gets stuck.
-        const trial = new Map(); // producer call index → producer with the new slices added
-        for (const { descriptor, target: memTarget } of patches) {
-            const producer = this.calls[descriptor.callIndex];
-            const t = trial.get(descriptor.callIndex) ?? { ...producer, memTargets: [...producer.memTargets], resultLengths: [...producer.resultLengths], returnOffsets: [...producer.returnOffsets] };
-            t.memTargets.push(memTarget);
-            t.resultLengths.push(descriptor.size);
-            t.returnOffsets.push(descriptor.offset);
-            trial.set(descriptor.callIndex, t);
+
+        // Validate every affected producer before mutating state so a failed addCall is retryable.
+        const trial = new Map();
+        for (const { producer, splice } of patches) {
+            const list = trial.get(producer) ?? [...this.calls[producer].splices];
+            list.push(splice);
+            trial.set(producer, list);
         }
-        for (const [index, t] of trial) encodeOffset(t, index, 0);
-        // each call with msg.value takes one `values` entry; the index field is 8 bits
-        if (msgValue > 0n && this.calls.filter((c) => c.msgValue > 0n).length >= 0xFF) {
-            throw new Error("msgValueIndex too large: at most 255 calls with msg.value per batch");
+        for (const [index, list] of trial) {
+            const merged = mergeLogicalSplices(list);
+            if (merged.length > MAX_SPLICES) {
+                throw new Error(`Call #${index}: Too many variables (${merged.length}) from one call; at most ${MAX_SPLICES} return-value slices can be used per call`);
+            }
         }
-        for (const { descriptor, target: memTarget } of patches) {
-            const producer = this.calls[descriptor.callIndex];
-            producer.memTargets.push(memTarget);
-            producer.resultLengths.push(descriptor.size);
-            producer.returnOffsets.push(descriptor.offset);
+
+        for (const { producer, splice } of patches) {
+            this.calls[producer].splices.push(splice);
         }
 
         this.calls.push({
             target,
-            fnCalldata,
-            calltype_flag: isStatic ? STATIC_CALL_FLAG : CALL_FLAG,
-            memTargets: [],
-            resultLengths: [],
-            returnOffsets: [],
-            msgValue,
+            calldata,
+            isStatic,
+            hasValue: isDynamicValue || msgValue > 0n,
+            value: isDynamicValue ? 0n : msgValue,
+            splices: [],
             functionName,
         });
 
@@ -419,29 +418,43 @@ export class TransactionBuilder {
         return result;
     }
 
-    /** The four inputs for MulticallScripter.execute(targets, offsets, calldatas, msgValues). */
+    /** Build the packed `bytes script` for MulticallScripter.execute(script). */
     build() {
-        const targets = [];
-        const offsets = [];
-        const calldatas = [];
-        const msgValues = [];
+        const mergedPerCall = this.calls.map((c) => mergeLogicalSplices(c.splices));
 
-        this.calls.forEach((call, i) => {
-            targets.push(call.target);
-            calldatas.push(call.fnCalldata);
-            let msgValueIndex = 0;
-            if (call.msgValue > 0n) {
-                msgValues.push(call.msgValue);
-                msgValueIndex = msgValues.length;
-            }
-            offsets.push(encodeOffset(call, i, msgValueIndex));
-        });
+        // Pass 1: compute exact byte offset of every record in the final script buffer.
+        const recStart = [];
+        const recEnd = [];
+        let cursor = 0;
+        for (let i = 0; i < this.calls.length; i++) {
+            const c = this.calls[i];
+            recStart.push(cursor);
+            const argsLen = (c.calldata.length - 2) / 2;
+            const size = HEADER_BYTES + (c.hasValue ? VALUE_BYTES : 0) + ARGS_LEN_BYTES + argsLen + mergedPerCall[i].length * SPLICE_BYTES;
+            cursor += size;
+            recEnd.push(cursor);
+        }
 
-        const packed = "0x" + calldatas.map(data => {
-            const length = (data.length - 2) / 2;
-            return BigInt(length).toString(16).padStart(64, "0")
-                + data.slice(2).padEnd(Math.ceil(length / 32) * 64, "0");
-        }).join("");
-        return { targets, offsets, calldatas: packed, msgValues };
+        // Pass 2: resolve relative splice destinations and encode all records.
+        const records = this.calls.map((c, i) => ({
+            target: c.target,
+            calldata: c.calldata,
+            isStatic: c.isStatic,
+            hasValue: c.hasValue,
+            value: c.value,
+            splices: mergedPerCall[i].map((s) => {
+                const consumer = this.calls[s.consumer];
+                const absDest = s.kind === "value"
+                    ? recStart[s.consumer] + HEADER_BYTES
+                    : recStart[s.consumer] + HEADER_BYTES + (consumer.hasValue ? VALUE_BYTES : 0) + ARGS_LEN_BYTES + s.targetOffset;
+                const dest = absDest - recEnd[i];
+                if (dest < 0 || dest > MAX_SPLICE_DEST) {
+                    throw new Error(`Call #${i}: splice destination out of range (${dest})`);
+                }
+                return { dest, src: s.src, len: s.len };
+            }),
+        }));
+
+        return encodeScript(records);
     }
 }

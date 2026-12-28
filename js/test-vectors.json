@@ -1,145 +1,141 @@
 [
   {
-    "kind": "static_call",
-    "mem_target": "0",
-    "result_length": "0",
-    "offset": "115339776388732929035197660848497720713218148788040405586178452820382218977280"
+    "name": "empty",
+    "records": [],
+    "script": "0x"
   },
   {
-    "kind": "static_call",
-    "mem_target": "4",
-    "result_length": "32",
-    "offset": "115339776388732929035197660848497720713223465700023545249670068048623340355616"
+    "name": "static_no_splices",
+    "records": [
+      {
+        "target": "0x0000000000000000000000000000000000000001",
+        "calldata": "0x70a08231",
+        "is_static": true,
+        "has_value": false,
+        "value": "0",
+        "splices": []
+      }
+    ],
+    "script": "0x800000000000000000000000000000000000000001000470a08231"
   },
   {
-    "kind": "static_call",
-    "mem_target": "36",
-    "result_length": "32",
-    "offset": "115339776388732929035197660848497720713266000995888662557602989874552311382048"
+    "name": "call_no_value",
+    "records": [
+      {
+        "target": "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+        "calldata": "0x12345678",
+        "is_static": false,
+        "has_value": false,
+        "value": "0",
+        "splices": []
+      }
+    ],
+    "script": "0x00deadbeefdeadbeefdeadbeefdeadbeefdeadbeef000412345678"
   },
   {
-    "kind": "static_call",
-    "mem_target": "1329227995784915872903807060280344575",
-    "result_length": "1329227995784915872903807060280344575",
-    "offset": "115341543235797707419527244145998463631733976271937281205136574426583511597055"
+    "name": "call_with_value",
+    "records": [
+      {
+        "target": "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+        "calldata": "0xd0e30db0",
+        "is_static": false,
+        "has_value": true,
+        "value": "1000000000000000000",
+        "splices": []
+      }
+    ],
+    "script": "0x40deadbeefdeadbeefdeadbeefdeadbeefdeadbeef0000000000000000000000000000000000000000000000000de0b6b3a76400000004d0e30db0"
   },
   {
-    "kind": "static_call",
-    "mem_target": "664613997892457936451903530140172288",
-    "result_length": "1267650600228229401496703205376",
-    "offset": "115340659812265318227362452497248092172476062531256493995885743024979568492544"
+    "name": "call_with_zero_value_slot",
+    "records": [
+      {
+        "target": "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+        "calldata": "0xd0e30db0",
+        "is_static": false,
+        "has_value": true,
+        "value": "0",
+        "splices": []
+      }
+    ],
+    "script": "0x40deadbeefdeadbeefdeadbeefdeadbeefdeadbeef00000000000000000000000000000000000000000000000000000000000000000004d0e30db0"
   },
   {
-    "kind": "state_changing_call",
-    "msg_value_index": 0,
-    "offset": "114887463540149662646824336688307533573166312910440247132899321632851308314624"
+    "name": "static_one_splice",
+    "records": [
+      {
+        "target": "0x0000000000000000000000000000000000000001",
+        "calldata": "0x70a08231",
+        "is_static": true,
+        "has_value": false,
+        "value": "0",
+        "splices": [
+          {
+            "dest": 27,
+            "src": 0,
+            "len": 32
+          }
+        ]
+      }
+    ],
+    "script": "0x810000000000000000000000000000000000000001000470a0823100001b00000020"
   },
   {
-    "kind": "state_changing_call",
-    "msg_value_index": 1,
-    "offset": "114889230387214441031153919985808276491682140394337122751857443239052600934400"
+    "name": "call_value_and_boundary_splices",
+    "records": [
+      {
+        "target": "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+        "calldata": "0xaabbccdd",
+        "is_static": false,
+        "has_value": true,
+        "value": "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+        "splices": [
+          {
+            "dest": 0,
+            "src": 0,
+            "len": 32
+          },
+          {
+            "dest": 16777215,
+            "src": 65535,
+            "len": 65535
+          },
+          {
+            "dest": 12345,
+            "src": 64,
+            "len": 128
+          }
+        ]
+      }
+    ],
+    "script": "0x43deadbeefdeadbeefdeadbeefdeadbeefdeadbeefffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff0004aabbccdd00000000000020ffffffffffffff00303900400080"
   },
   {
-    "kind": "state_changing_call",
-    "msg_value_index": 255,
-    "offset": "115338009541668150650868077550996977794702321304143529967220331214180926357504"
-  },
-  {
-    "kind": "static_call_partial_return",
-    "mem_targets": [
-      4
+    "name": "two_records",
+    "records": [
+      {
+        "target": "0x0000000000000000000000000000000000000001",
+        "calldata": "0x11223344",
+        "is_static": true,
+        "has_value": false,
+        "value": "0",
+        "splices": [
+          {
+            "dest": 27,
+            "src": 0,
+            "len": 32
+          }
+        ]
+      },
+      {
+        "target": "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+        "calldata": "0x556677880000000000000000000000000000000000000000000000000000000000000000",
+        "is_static": false,
+        "has_value": true,
+        "value": "42",
+        "splices": []
+      }
     ],
-    "result_lengths": [
-      32
-    ],
-    "return_offsets": [
-      0
-    ],
-    "return_data_size": 32,
-    "offset": "113982837842983136297829865403888261460911011168927447632006487955272869355521"
-  },
-  {
-    "kind": "static_call_partial_return",
-    "mem_targets": [
-      4,
-      36
-    ],
-    "result_lengths": [
-      32,
-      32
-    ],
-    "return_offsets": [
-      0,
-      32
-    ],
-    "return_data_size": 64,
-    "offset": "113982837842983136297829865456502320404823516224270005130106959740270005993474"
-  },
-  {
-    "kind": "static_call_partial_return",
-    "mem_targets": [
-      4,
-      36,
-      68
-    ],
-    "result_lengths": [
-      32,
-      32,
-      32
-    ],
-    "return_offsets": [
-      0,
-      32,
-      64
-    ],
-    "return_data_size": 96,
-    "offset": "113982837842983136297829865456502320404913903727983379560580146072198790012931"
-  },
-  {
-    "kind": "static_call_partial_return",
-    "mem_targets": [
-      1099511627775
-    ],
-    "result_lengths": [
-      65535
-    ],
-    "return_offsets": [
-      0
-    ],
-    "return_data_size": 65535,
-    "offset": "113984604690047906647469227406437626669617705505687578635317420464310990143233"
-  },
-  {
-    "kind": "call_partial_return",
-    "msg_value_index": 1,
-    "mem_targets": [
-      4
-    ],
-    "result_lengths": [
-      32
-    ],
-    "return_offsets": [
-      0
-    ],
-    "return_data_size": 32,
-    "offset": "113532291841464648293786124541198817239375002775224164797685478373943251312641"
-  },
-  {
-    "kind": "call_partial_return",
-    "msg_value_index": 255,
-    "mem_targets": [
-      4,
-      36
-    ],
-    "result_lengths": [
-      32,
-      32
-    ],
-    "return_offsets": [
-      0,
-      32
-    ],
-    "return_data_size": 64,
-    "offset": "113981070995918357913500282159001577486307688740373129511148838134068713373698"
+    "script": "0x81000000000000000000000000000000000000000100041122334400001b0000002040deadbeefdeadbeefdeadbeefdeadbeefdeadbeef000000000000000000000000000000000000000000000000000000000000002a0024556677880000000000000000000000000000000000000000000000000000000000000000"
   }
 ]

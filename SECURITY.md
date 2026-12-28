@@ -6,15 +6,16 @@ privately to the maintainer listed in `js/package.json` before disclosing them.
 
 ## Trust model
 
-`MulticallScripter.execute` takes four caller-supplied inputs and guarantees only:
+`MulticallScripter.execute(bytes script)` takes one caller-supplied packed script buffer and guarantees only:
 
 1. the calls run in order, atomically (any failure reverts the whole transaction with the
    callee's revert data);
-2. return data is written exactly where the offset words say, and only inside the memory that
-   holds the batch's own calldata;
+2. return data is written exactly where the splice descriptors say, and only inside the memory
+   that holds the script buffer itself;
 3. every byte spliced comes from bytes the callee actually returned;
-4. `msg.value` forwarded per call is taken from `values` by a checked index, and whatever part
-   of `msg.value` the batch did not spend is returned to the caller.
+4. `msg.value` forwarded per call is read from the record's inline 32-byte value field (when
+   `FLAG_VALUE` is set), and whatever part of `msg.value` the batch did not spend is returned to
+   the caller (skipped for EIP-7702 self-calls).
 
 It does **not** validate targets or calldata contents. A script that calls a malicious contract
 gets whatever that contract does. Execution depends only on the decoded inputs, not on how they
@@ -86,7 +87,8 @@ Build: the optimizer was off; it is now on (via-IR), and the compilation target 
   return-data buffer) and by tests,
   not by proof.
 - **Delegation lifecycle.** The nonce uses ERC-7201 namespace `multicall-scripting.7702.nonce`.
-  Domain version 3 rejects old slot-zero signatures. An arbitrary delegate can still deliberately
+  Domain version 4 covers `keccak256(script)` for the 1-arg packed script ABI and rejects earlier
+  domain versions (1, 2, 3). An arbitrary delegate can still deliberately
   overwrite this namespace; storage-safe migration is a caller responsibility. Removing delegation
   preserves storage and does not invalidate unused signatures after restoration. An empty signed
   batch consumes the current nonce; ordinary self-calls do not. `invalidateNonces` (account only)
@@ -209,23 +211,24 @@ access (26,490 → 26,495 at zero; 6,590 → 6,595 with initialized, warm nonce 
 intentional delegate hardening cost; write-executor gas did not increase.
 These are workload-specific receipts and measurements, not universal gas estimates.
 
-**Superseded build — the rehearsal above has not been re-run.** Later changes (ERC-1271, token-receiver
-hooks, `invalidateNonces`, EIP-2098 and EIP-2 low-`s` on the delegate; scratch-space ETH accounting and
-self-refund skipping in the executor; validation-order alignment in the reader) change all three
-runtimes. Same compiler settings:
+Latest rehearsal (v3 1-arg packed `bytes script` ABI, 2026-12-27): Ethereum block **26,725,169**,
+local chain 31337, Anvil hardfork `Bpo1`. The 0.1 ETH multi-protocol swap (ETH -> WETH -> DAI ->
+USDC) used **297,182 gas**; authorization/self-call used **86,150 gas**; first signed batch used
+**75,468 gas**; subsequent signed batch used **61,766 gas**. On the Solidity mainnet-fork WETH +
+Uniswap V2 swap, `MulticallScripter` used **110,840 gas** vs **120,246 gas** for Multicall3.
 
 | Contract | Predicted CREATE2 address (current build) |
 |---|---|
-| `MulticallScripter` | `0x08Dfb35ad5BFB9D2600799997Fb66B26e730dD2a` |
-| `MulticallScripterReadOnly` | `0x36c50836bA409501621cbeBB00581221e515e29a` |
-| `SevenSevenZeroTwoCaller` | `0x1E369D378Ca49396bAAE0acfa52C076023f31419` |
+| `MulticallScripter` | `0x039eb5FAE17c74af717Cc91FFc47eDe5D47CFd6B` |
+| `MulticallScripterReadOnly` | `0x8396Ba14EBA7Fc4F2C9608786b51C67097c1CBE9` |
+| `SevenSevenZeroTwoCaller` | `0x68c9d53c0d8287ED52Fde02fe35D5283c7607a6a` |
 
-Runtime code hashes for the current build (run `script/rehearse.sh` before relying on them):
+Runtime code hashes for the current build:
 
 ```text
-MulticallScripter: 0x725350d449c04afde8eb3b15c68e6c492b1eb794b6f18f8edc42219b82a61d9e
-MulticallScripterReadOnly: 0x647b57017197b555bbdd8bb1aade7441014e768a7b0a6b167209e51c44b330a6
-SevenSevenZeroTwoCaller: 0xcbe4dbe46f37bef62ef6ea9454accb76736ae2c058eae48565f207569d647d73
+MulticallScripter: 0xd3b0010e303bbe805ece6e92fcd9bc00c7e9a60030102ae17b44335ea6b42bd6
+MulticallScripterReadOnly: 0x95b855f78548b34a2c1b0da5403212ad27551cb29f64738bb61c635281eb1ee7
+SevenSevenZeroTwoCaller: 0x87dc3f3d05e6378f97fc7506f14ca1f8db1d437821dd0a117e71a01bab3bfcea
 ```
 
 ### Compiler review and remaining release work

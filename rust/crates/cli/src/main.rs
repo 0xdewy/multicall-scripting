@@ -1,9 +1,7 @@
-//! CLI for building multicall transactions — Rust port of js/cli.js.
+//! CLI for building multicall scripts — Rust port of js/cli.js.
 //!
 //! Usage: `tx-builder-rs '<callsJSON>'` where callsJSON is an array of
-//! `{abiPath, target, functionName, args, value}`. Prints the same JSON shape as js/cli.js
-//! (`{targets, offsets, calldatas, msgValues}`), so the Foundry FFI tests in test/JsLibrary.t.sol
-//! (and the Rust-backed RustLibrary tests) can consume Rust output unchanged.
+//! `{abiPath, target, functionName, args, value}`. Prints `{"script":"0x..."}`.
 
 use std::fs;
 use std::process::exit;
@@ -11,7 +9,7 @@ use std::process::exit;
 use alloy_dyn_abi::{DynSolType, DynSolValue};
 use alloy_json_abi::{Function, JsonAbi};
 use alloy_primitives::{Address, U256};
-use multicall_scripter::{Arg, ReturnRef, TransactionBuilder};
+use multicall_scripter::{Arg, MsgValue, ReturnRef, TransactionBuilder};
 use serde_json::{json, Value};
 
 fn main() {
@@ -43,7 +41,7 @@ fn run(calls_json: &str) -> Result<(), String> {
             .ok_or("missing target")?
             .parse()
             .map_err(|e| format!("invalid target address: {e}"))?;
-        let value = parse_u256(&call["value"])?;
+        let value = parse_msg_value(&call["value"])?;
 
         let abi = load_abi(abi_path)?;
         let functions = abi
@@ -73,14 +71,8 @@ fn run(calls_json: &str) -> Result<(), String> {
             .map_err(|e| format!("Error processing call {function_name}: {e}"))?;
     }
 
-    let out = builder.build().map_err(|e| e.to_string())?;
-
-    let result = json!({
-        "targets": out.targets.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
-        "offsets": out.offsets.iter().map(|o| o.to_string()).collect::<Vec<_>>(),
-        "calldatas": out.calldatas.to_string(),
-        "msgValues": out.msg_values.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
-    });
+    let script = builder.build().map_err(|e| e.to_string())?;
+    let result = json!({ "script": script.to_string() });
     println!(
         "{}",
         serde_json::to_string(&result).map_err(|e| e.to_string())?
@@ -88,10 +80,21 @@ fn run(calls_json: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_msg_value(val: &Value) -> Result<MsgValue, String> {
+    if let Some(obj) = val.as_object() {
+        if obj.contains_key("callIndex") {
+            let call_index = parse_ref_u64(obj.get("callIndex"), "value.callIndex")? as usize;
+            let offset = parse_ref_u64(obj.get("offset"), "value.offset")?;
+            let size = parse_ref_u64(obj.get("size"), "value.size")?;
+            return Ok(MsgValue::Dynamic(ReturnRef::raw(call_index, offset, size)));
+        }
+    }
+    Ok(MsgValue::Static(parse_u256(val)?))
+}
+
 fn build_args(function: &Function, json_args: &[Value]) -> Result<Vec<Arg>, String> {
     let mut out = Vec::with_capacity(json_args.len());
     for (i, raw) in json_args.iter().enumerate() {
-        // A partial-return reference: { callIndex, offset, size }
         if let Some(obj) = raw.as_object() {
             if obj.contains_key("callIndex") {
                 let call_index = parse_ref_u64(obj.get("callIndex"), "ref.callIndex")? as usize;
@@ -112,7 +115,9 @@ fn build_args(function: &Function, json_args: &[Value]) -> Result<Vec<Arg>, Stri
 
 fn parse_ref_u64(val: Option<&Value>, label: &str) -> Result<u64, String> {
     match val {
-        Some(Value::Number(n)) => n.as_u64().ok_or_else(|| format!("{label} must be a non-negative integer")),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .ok_or_else(|| format!("{label} must be a non-negative integer")),
         Some(Value::String(s)) if !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) => s
             .parse::<u64>()
             .map_err(|_| format!("{label} must be a non-negative integer")),
@@ -120,7 +125,6 @@ fn parse_ref_u64(val: Option<&Value>, label: &str) -> Result<u64, String> {
     }
 }
 
-/// Coerce a JSON arg into a `DynSolValue` for the given type, via alloy's human-readable parser.
 fn coerce(ty: &DynSolType, val: &Value) -> Result<DynSolValue, String> {
     let s = to_coerce_string(val)?;
     ty.coerce_str(&s)
@@ -187,8 +191,6 @@ fn parse_u256(val: &Value) -> Result<U256, String> {
     }
 }
 
-/// Loads an ABI from a file, accepting either a raw ABI array or a Foundry artifact `{ "abi": [...] }`.
-/// Mirrors js/abi.js (minus the multi-path fallback — the caller passes an explicit path).
 fn load_abi(path: &str) -> Result<JsonAbi, String> {
     let raw = fs::read_to_string(path).map_err(|e| format!("cannot read ABI {path}: {e}"))?;
     let value: Value =

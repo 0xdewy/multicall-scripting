@@ -14,19 +14,12 @@ interface IWeiroll {
 }
 
 contract GasTest is Test, Events, CallBuilder {
-    /// @dev Address of the VmTest contract.
     MulticallScripter multicall;
     Weiroll weiroll;
     Planner planner;
     Events events;
     Math math;
 
-    address[] targets;
-    uint256[] offsets;
-    bytes[] calldatas;
-    uint256[] values;
-
-    /// @dev Setup the testing environment.
     function setUp() public {
         multicall = new MulticallScripter();
         weiroll = new Weiroll();
@@ -45,7 +38,6 @@ contract GasTest is Test, Events, CallBuilder {
         uint256 directGas;
         uint256 g;
 
-        // Warm the same targets before all measurements so access costs are comparable.
         assertGt(address(math).code.length, 0);
         assertGt(address(events).code.length, 0);
 
@@ -63,16 +55,15 @@ contract GasTest is Test, Events, CallBuilder {
         weirollGas = vm.lastCallGas().gasTotalUsed;
 
         // encode calls for scripter contract
+        bytes memory pairRec = bytes.concat(
+            encodeStatic(address(math), abi.encodeWithSelector(math.add.selector, a, b), uint24(CD_OFFSET + 4), 0, 32),
+            encodeCall(address(events), abi.encodeWithSelector(events.logUint.selector, uint256(0)))
+        );
+        bytes memory script;
         for (uint256 i = 0; i < 30; i++) {
-            calldatas.push(abi.encodeWithSelector(math.add.selector, a, b));
-            targets.push(address(math));
-            offsets.push(staticCall(0x4, 0x20));
-
-            calldatas.push(abi.encodeWithSelector(events.logUint.selector, 0x0));
-            targets.push(address(events));
-            offsets.push(stateChangingCall(0x0));
+            script = bytes.concat(script, pairRec);
         }
-        multicall.execute(targets, offsets, pack(calldatas), values);
+        multicall.execute(script);
         scripterGas = vm.lastCallGas().gasTotalUsed;
 
         // make calls directly for baseline
@@ -83,13 +74,8 @@ contract GasTest is Test, Events, CallBuilder {
         }
         directGas = g - gasleft();
 
-        // Scripter must beat Weiroll (core value proposition: ~2x advantage)
         assertLt(scripterGas, weirollGas, "Scripter must beat Weiroll on 30-call chain");
-
-        // Scripter overhead must stay within 3x of direct calls
         assertLt(scripterGas, directGas * 3, "Scripter overhead >3x direct calls");
-
-        // Weiroll must beat naive iteration (sanity check)
         assertLt(weirollGas, directGas * 30, "Weiroll too slow vs direct");
     }
 }

@@ -50,42 +50,31 @@ contract CallBuilderTest is Test, CallBuilder, UniV2 {
     function test_simple_usage() public {
         uint256 call1 = scripter.call_static(address(math), abi.encodeWithSelector(math.add.selector, 2, 2));
         uint256 call2 = scripter.call_static(address(math), abi.encodeWithSelector(math.add.selector, 2, 0));
-        // use first return data from call1 as second param of call2
         scripter.useCallOutput(call1.first(), call2.second());
 
-        // use first return data from call2 as first param of call3
         uint256 call3 = scripter.call(address(math), abi.encodeWithSelector(math.setNum.selector, 0), 0);
         scripter.useCallOutput(call2.first(), call3.first());
 
-        (address[] memory targets, uint256[] memory offsets, bytes[] memory calldatas, uint256[] memory values) =
-            scripter.build();
-
-        multicall.execute(targets, offsets, pack(calldatas), values);
+        multicall.execute(scripter.build());
 
         assertEq(math.number(), 6);
     }
 
     // getTupleConstant() -> (1, 2, 3); use the SECOND element (start=0x20) to set math number
-    // This exercises the staticCallPartialReturn path (non-zero returnData.start).
     function test_partial_return_second_var() public {
         uint256 get_call = scripter.call_static(
             address(dynamicReturn), abi.encodeWithSelector(DynamicReturn.getTupleConstant.selector)
         );
         uint256 set_call = scripter.call(address(math), abi.encodeWithSelector(Math.setNum.selector, 0), 0);
-        // take the second tuple element (offset 0x20) and put it at the first param of setNum
         scripter.useCallOutput(get_call.second(), set_call.first());
 
-        (address[] memory targets, uint256[] memory offsets, bytes[] memory calldatas, uint256[] memory values) =
-            scripter.build();
-        multicall.execute(targets, offsets, pack(calldatas), values);
+        multicall.execute(scripter.build());
 
         assertEq(math.number(), 2);
     }
 
     // getTupleConstant() -> (1, 2, 3); use elements 1 and 3 (skip 2) to set a tuple
-    // Two non-contiguous vars triggers staticCallPartialReturn with multiple variables.
     function test_partial_return_multiple_vars() public {
-        // setTuple(max, max, max)
         scripter.call(
             address(dynamicReturn),
             abi.encodeWithSelector(
@@ -94,24 +83,20 @@ contract CallBuilderTest is Test, CallBuilder, UniV2 {
             0
         );
 
-        // getTupleConstant() -> (1, 2, 3); select elements at offsets 0 and 0x40
         uint256 get_call = scripter.call_static(
             address(dynamicReturn), abi.encodeWithSelector(DynamicReturn.getTupleConstant.selector)
         );
 
-        // setTuple(0, max, 0) — placeholders for elements 1 and 3
         uint256 set_call = scripter.call(
             address(dynamicReturn),
             abi.encodeWithSelector(DynamicReturn.setTuple.selector, uint256(0), type(uint256).max, uint256(0)),
             0
         );
 
-        scripter.useCallOutput(get_call.first(), set_call.first()); // element 1 -> param 1
-        scripter.useCallOutput(get_call.third(), set_call.third()); // element 3 -> param 3
+        scripter.useCallOutput(get_call.first(), set_call.first());
+        scripter.useCallOutput(get_call.third(), set_call.third());
 
-        (address[] memory targets, uint256[] memory offsets, bytes[] memory calldatas, uint256[] memory values) =
-            scripter.build();
-        multicall.execute(targets, offsets, pack(calldatas), values);
+        multicall.execute(scripter.build());
 
         (uint256 a, uint256 b, uint256 c) = dynamicReturn.tuple();
         assertEq(a, 1);
@@ -119,44 +104,37 @@ contract CallBuilderTest is Test, CallBuilder, UniV2 {
         assertEq(c, 3);
     }
 
-    // simpleReturn.setUint(42) → returns 42 (state-changing, 0xFB path) → math.setNum(<42>)
+    // simpleReturn.setUint(42) -> returns 42 -> math.setNum(<42>)
     function test_state_changing_partial_return() public {
         uint256 set_call =
             scripter.call(address(simpleReturn), abi.encodeWithSelector(SimpleReturn.setUint.selector, uint256(42)), 0);
         uint256 use_call = scripter.call(address(math), abi.encodeWithSelector(Math.setNum.selector, uint256(0)), 0);
         scripter.useCallOutput(set_call.first(), use_call.first());
 
-        (address[] memory targets, uint256[] memory offsets, bytes[] memory calldatas, uint256[] memory values) =
-            scripter.build();
-        multicall.execute(targets, offsets, pack(calldatas), values);
+        multicall.execute(scripter.build());
 
         assertEq(math.number(), 42);
     }
 
     // swap on v2 directly, using multicall scripter
-    // weth.deposit() -> weth.transfer(univ2, amt) -> univ2.swap();
     function test_mint_weth_and_swap() public {
         vm.skip(!forked);
         address pair = getPair(WETH, DAI);
         uint256 amount_out = getAmountOut(pair, ETH_AMT, WETH, DAI);
         (uint256 amount_0, uint256 amount_1) = WETH > DAI ? (amount_out, uint256(0)) : (uint256(0), amount_out);
 
-        // encode calls
         scripter.call(WETH, abi.encodeWithSignature("deposit()"), ETH_AMT);
         scripter.call(WETH, abi.encodeWithSignature("transfer(address,uint256)", pair, ETH_AMT), 0);
         scripter.call(
             pair, abi.encodeWithSelector(IUniswapV2Pair.swap.selector, amount_0, amount_1, address(this), bytes("")), 0
         );
-        (address[] memory targets, uint256[] memory offsets, bytes[] memory calldatas, uint256[] memory values) =
-            scripter.build();
+        bytes memory script = scripter.build();
 
-        // The deterministic test address already has ETH on mainnet. This batch must not
-        // retain any new ETH; pre-existing funds are outside the msg.value refund accounting.
         uint256 executorEthBefore = address(multicall).balance;
         uint256 daiBefore = IERC20(DAI).balanceOf(address(this));
         uint256 gasBefore = gasleft();
 
-        multicall.execute{value: ETH_AMT}(targets, offsets, pack(calldatas), values);
+        multicall.execute{value: ETH_AMT}(script);
 
         console2.log("gas used: ", gasBefore - gasleft());
         assertEq(IERC20(DAI).balanceOf(address(this)) - daiBefore, amount_out);
@@ -165,8 +143,6 @@ contract CallBuilderTest is Test, CallBuilder, UniV2 {
         assertEq(address(multicall).balance, executorEthBefore);
     }
 
-    // weth.deposit() -> weth.transfer(univ2, amt) -> univ2.swap();
-    // to compare gas against regular multicall
     function test_mint_weth_and_swap_multicall3() public {
         vm.skip(!forked);
         address pair = getPair(WETH, DAI);
@@ -194,4 +170,3 @@ contract CallBuilderTest is Test, CallBuilder, UniV2 {
         assertEq(IERC20(WETH).balanceOf(multicall3), 0);
     }
 }
-

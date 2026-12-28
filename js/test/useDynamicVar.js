@@ -26,16 +26,8 @@ function main() {
     BigInt(0),
   );
 
-  const result = builder.build();
-
-  const serializableResult = {
-    targets: result.targets,
-    offsets: result.offsets.map((offset) => offset.toString()),
-    calldatas: result.calldatas,
-    msgValues: result.msgValues.map(v => Number(v)),
-  };
-
-  console.log(JSON.stringify(serializableResult));
+  const script = builder.build();
+  console.log(JSON.stringify({ script }));
 }
 
 main();

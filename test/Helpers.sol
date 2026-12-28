@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0
-pragma solidity ^0.8.11;
+pragma solidity ^0.8.28;
 
 contract Math {
     uint256 public number;
@@ -17,22 +17,15 @@ contract Math {
 
 contract Events {
     event LogUint(uint256 value);
-    event Paid(uint256 value);
-    event LogAddress(address addr);
 
     function logUint(uint256 value) public {
         emit LogUint(value);
-    }
-
-    function logAddress(address addr) public {
-        emit LogAddress(addr);
     }
 }
 
 contract Fuzzy {
     bytes public state;
     bytes public state2;
-    bool public booool;
 
     function changeState(bytes calldata b) public returns (bool) {
         state2 = state;
@@ -42,10 +35,6 @@ contract Fuzzy {
 
     function getState() public view returns (bytes memory) {
         return state;
-    }
-
-    function setBool(bool a) public {
-        booool = a;
     }
 }
 
@@ -75,19 +64,11 @@ contract SimpleReturn {
 }
 
 contract DynamicReturn {
-    struct TuplePacked {
-        uint128 a;
-        uint64 b;
-        uint64 c;
-    }
-
     struct Tuple {
         uint256 a;
         uint256 b;
         uint256 c;
     }
-
-    TuplePacked public tuplePacked;
 
     Tuple public tuple;
 
@@ -97,14 +78,6 @@ contract DynamicReturn {
 
     function getTupleConstant() public pure returns (Tuple memory) {
         return Tuple(1, 2, 3);
-    }
-
-    function setTuplePacked(uint128 a, uint64 b, uint64 c) public {
-        tuplePacked = TuplePacked(a, b, c);
-    }
-
-    function getTuplePackedConstant() public pure returns (TuplePacked memory) {
-        return TuplePacked(1, 2, 3);
     }
 }
 
@@ -201,17 +174,10 @@ contract ArrayElementAccess {
     }
 }
 
-contract CalldataVerifier {
-    uint256 public lastCalldataLength;
-    function noArgs() external payable { lastCalldataLength = msg.data.length; }
-    function noArgsView() external pure returns (uint256) { return msg.data.length; }
-}
-
 contract StringAndBytesOperations {
     string public text;
     bytes public dynamicBytes;
 
-    // String operations
     function setText(string calldata _text) public {
         text = _text;
     }
@@ -220,11 +186,6 @@ contract StringAndBytesOperations {
         return text;
     }
 
-    function getTextLength() public view returns (uint256) {
-        return bytes(text).length;
-    }
-
-    // Bytes operations
     function setDynamicBytes(bytes calldata data) public {
         dynamicBytes = data;
     }
@@ -233,21 +194,10 @@ contract StringAndBytesOperations {
         return dynamicBytes;
     }
 
-    function getBytesLength() public view returns (uint256) {
-        return dynamicBytes.length;
-    }
-
-    // String manipulation
-    function concatenateStrings(string calldata a, string calldata b) public pure returns (string memory) {
-        return string(abi.encodePacked(a, b));
-    }
-
-    // Bytes manipulation
     function concatenateBytes(bytes calldata a, bytes calldata b) public pure returns (bytes memory) {
         return abi.encodePacked(a, b);
     }
 
-    // Constant values for testing
     function getConstantString() public pure returns (string memory) {
         return "Hello, Multicall Scripting!";
     }
