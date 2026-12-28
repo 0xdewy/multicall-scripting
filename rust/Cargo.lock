@@ -1117,7 +1117,6 @@ dependencies = [
  "alloy-json-abi",
  "alloy-primitives",
  "multicall-scripter",
- "serde",
  "serde_json",
 ]
 

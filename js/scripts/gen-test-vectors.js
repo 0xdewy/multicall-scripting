@@ -1,4 +1,4 @@
-// Generates js/test-vectors.json — shared golden vectors for cross-language offset parity.
+// Generates js/test-vectors.json — shared golden vectors for cross-language packed-record parity.
 //
 // The JS encoders are the source of truth for the vectors; both the JS suite
 // (js/test/goldenVectors.test.js) and the Rust codec tests assert against this file. Regenerate
@@ -7,79 +7,81 @@
 import { writeFileSync } from "fs";
 import { fileURLToPath } from "url";
 import { dirname, join } from "path";
-import {
-    staticCall,
-    stateChangingCall,
-    staticCallPartialReturn,
-    callPartialReturn,
-} from "../encoding.js";
+import { encodeCall, encodeScript } from "../encoding.js";
 
-const U120_MAX = (1n << 120n) - 1n;
-const U40_MAX = (1n << 40n) - 1n;
+const T1 = "0x0000000000000000000000000000000000000001";
+const T2 = "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
 
 const vectors = [];
 
-function staticCallVec(memTarget, resultLength) {
+function addVec(name, records) {
     vectors.push({
-        kind: "static_call",
-        mem_target: memTarget.toString(),
-        result_length: resultLength.toString(),
-        offset: staticCall(memTarget, resultLength).toString(),
+        name,
+        records: records.map((r) => ({
+            target: r.target,
+            calldata: r.calldata ?? "0x",
+            is_static: Boolean(r.isStatic),
+            has_value: Boolean(r.hasValue) || BigInt(r.value ?? 0) > 0n,
+            value: BigInt(r.value ?? 0).toString(),
+            splices: (r.splices ?? []).map((s) => ({ dest: s.dest, src: s.src, len: s.len })),
+        })),
+        script: encodeScript(records),
     });
 }
 
-function stateChangingVec(msgValueIndex) {
-    vectors.push({
-        kind: "state_changing_call",
-        msg_value_index: Number(msgValueIndex),
-        offset: stateChangingCall(msgValueIndex).toString(),
-    });
+// 1. Empty script
+addVec("empty", []);
+
+// 2. Single static call, no splices
+addVec("static_no_splices", [
+    { target: T1, calldata: "0x70a08231", isStatic: true },
+]);
+
+// 3. Single state-changing call, no value, no splices
+addVec("call_no_value", [
+    { target: T2, calldata: "0x12345678", isStatic: false },
+]);
+
+// 4. State-changing call with static ETH value
+addVec("call_with_value", [
+    { target: T2, calldata: "0xd0e30db0", isStatic: false, value: 1000000000000000000n },
+]);
+
+// 5. State-changing call with dynamic ETH value placeholder (hasValue=true, value=0)
+addVec("call_with_zero_value_slot", [
+    { target: T2, calldata: "0xd0e30db0", isStatic: false, hasValue: true, value: 0n },
+]);
+
+// 6. Static call with 1 splice
+addVec("static_one_splice", [
+    { target: T1, calldata: "0x70a08231", isStatic: true, splices: [{ dest: 27, src: 0, len: 32 }] },
+]);
+
+// 7. Call with value and 3 splices (including boundary values)
+addVec("call_value_and_boundary_splices", [
+    {
+        target: T2,
+        calldata: "0xaabbccdd",
+        isStatic: false,
+        value: (1n << 256n) - 1n,
+        splices: [
+            { dest: 0, src: 0, len: 32 },
+            { dest: 0xffffff, src: 0xffff, len: 0xffff },
+            { dest: 12345, src: 64, len: 128 },
+        ],
+    },
+]);
+
+// 8. Multi-record script
+addVec("two_records", [
+    { target: T1, calldata: "0x11223344", isStatic: true, splices: [{ dest: 27, src: 0, len: 32 }] },
+    { target: T2, calldata: "0x55667788" + "00".repeat(32), isStatic: false, value: 42n },
+]);
+
+// 9. Sanity check encodeCall matches single-record encodeScript
+if (encodeCall({ target: T1, calldata: "0x", isStatic: true }) !== encodeScript([{ target: T1, calldata: "0x", isStatic: true }])) {
+    throw new Error("encodeCall mismatch");
 }
-
-function staticPartialVec(memTargets, resultLengths, returnOffsets, returnDataSize) {
-    vectors.push({
-        kind: "static_call_partial_return",
-        mem_targets: memTargets,
-        result_lengths: resultLengths,
-        return_offsets: returnOffsets,
-        return_data_size: returnDataSize,
-        offset: staticCallPartialReturn(memTargets, resultLengths, returnOffsets, returnDataSize).toString(),
-    });
-}
-
-function callPartialVec(msgValueIndex, memTargets, resultLengths, returnOffsets, returnDataSize) {
-    vectors.push({
-        kind: "call_partial_return",
-        msg_value_index: msgValueIndex,
-        mem_targets: memTargets,
-        result_lengths: resultLengths,
-        return_offsets: returnOffsets,
-        return_data_size: returnDataSize,
-        offset: callPartialReturn(msgValueIndex, memTargets, resultLengths, returnOffsets, returnDataSize).toString(),
-    });
-}
-
-// static_call: small, zero, and full-width boundary values
-staticCallVec(0n, 0n);
-staticCallVec(4n, 32n);
-staticCallVec(36n, 32n);
-staticCallVec(U120_MAX, U120_MAX);
-staticCallVec(1n << 119n, 1n << 100n);
-
-// state_changing_call: no value, indexed value, max index
-stateChangingVec(0n);
-stateChangingVec(1n);
-stateChangingVec(255n);
-
-// static_call_partial_return: 1, 2, 3 vars, and per-field max
-staticPartialVec([4], [32], [0], 32);
-staticPartialVec([4, 36], [32, 32], [0, 32], 64);
-staticPartialVec([4, 36, 68], [32, 32, 32], [0, 32, 64], 96);
-staticPartialVec([Number(U40_MAX)], [65535], [0], 65535);
-
-// call_partial_return: with msg.value index, 1 and 2 vars
-callPartialVec(1, [4], [32], [0], 32);
-callPartialVec(255, [4, 36], [32, 32], [0, 32], 64);
 
 const outPath = join(dirname(fileURLToPath(import.meta.url)), "..", "test-vectors.json");
 writeFileSync(outPath, JSON.stringify(vectors, null, 2) + "\n");

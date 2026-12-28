@@ -1,18 +1,14 @@
-import { staticCall, stateChangingCall, staticCallPartialReturn } from "../index.js";
+import { encodeCall } from "../index.js";
 
-// Emit known offsets so Solidity can decode them with CallDecoder and verify the bit layout.
+// Emit known encoded records so Solidity can verify JS <-> Solidity binary layout parity.
 function main() {
+    const T = "0x0000000000000000000000000000000000000001";
     const cases = {
-        // staticCall: memTarget=0x24, resultLength=0x20
-        staticCallSimple: staticCall(0x24, 0x20).toString(),
-        // stateChangingCall: no value (msgValueIndex=0)
-        stateChangingNoValue: stateChangingCall(0).toString(),
-        // stateChangingCall: msgValueIndex=2
-        stateChangingWithValue: stateChangingCall(2).toString(),
-        // staticCallPartialReturn: one variable, memTarget=0x04, resultLength=0x20, returnOffset=0x20, returnDataSize=0x60
-        partialReturnOne: staticCallPartialReturn([0x04], [0x20], [0x20], 0x60).toString(),
-        // staticCallPartialReturn: two variables
-        partialReturnTwo: staticCallPartialReturn([0x04, 0x44], [0x20, 0x20], [0x00, 0x40], 0x60).toString(),
+        staticCallSimple: encodeCall({ target: T, calldata: "0x70a08231", isStatic: true, splices: [{ dest: 0x24, src: 0, len: 0x20 }] }),
+        stateChangingNoValue: encodeCall({ target: T, calldata: "0x12345678", isStatic: false }),
+        stateChangingWithValue: encodeCall({ target: T, calldata: "0x12345678", isStatic: false, value: 1000n }),
+        partialReturnOne: encodeCall({ target: T, calldata: "0x70a08231", isStatic: true, splices: [{ dest: 0x04, src: 0x20, len: 0x20 }] }),
+        partialReturnTwo: encodeCall({ target: T, calldata: "0x70a08231", isStatic: true, splices: [{ dest: 0x04, src: 0x00, len: 0x20 }, { dest: 0x44, src: 0x40, len: 0x20 }] }),
     };
 
     console.log(JSON.stringify(cases));

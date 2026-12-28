@@ -6,15 +6,16 @@ privately to the maintainer listed in `js/package.json` before disclosing them.
 
 ## Trust model
 
-`MulticallScripter.execute` takes four caller-supplied inputs and guarantees only:
+`MulticallScripter.execute(bytes script)` takes one caller-supplied packed script buffer and guarantees only:
 
 1. the calls run in order, atomically (any failure reverts the whole transaction with the
    callee's revert data);
-2. return data is written exactly where the offset words say, and only inside the memory that
-   holds the batch's own calldata;
+2. return data is written exactly where the splice descriptors say, and only inside the memory
+   that holds the script buffer itself;
 3. every byte spliced comes from bytes the callee actually returned;
-4. `msg.value` forwarded per call is taken from `values` by a checked index, and whatever part
-   of `msg.value` the batch did not spend is returned to the caller.
+4. `msg.value` forwarded per call is read from the record's inline 32-byte value field (when
+   `FLAG_VALUE` is set), and whatever part of `msg.value` the batch did not spend is returned to
+   the caller (skipped for EIP-7702 self-calls).
 
 It does **not** validate targets or calldata contents. A script that calls a malicious contract
 gets whatever that contract does. Execution depends only on the decoded inputs, not on how they
@@ -86,7 +87,8 @@ Build: the optimizer was off; it is now on (via-IR), and the compilation target 
   return-data buffer) and by tests,
   not by proof.
 - **Delegation lifecycle.** The nonce uses ERC-7201 namespace `multicall-scripting.7702.nonce`.
-  Domain version 3 rejects old slot-zero signatures. An arbitrary delegate can still deliberately
+  Domain version 4 covers `keccak256(script)` for the 1-arg packed script ABI and rejects earlier
+  domain versions (1, 2, 3). An arbitrary delegate can still deliberately
   overwrite this namespace; storage-safe migration is a caller responsibility. Removing delegation
   preserves storage and does not invalidate unused signatures after restoration. An empty signed
   batch consumes the current nonce; ordinary self-calls do not. `invalidateNonces` (account only)
@@ -116,8 +118,8 @@ Build: the optimizer was off; it is now on (via-IR), and the compilation target 
   the bare executor. A call can spend an existing balance; insufficient available ETH causes
   the call to fail. The delegate deliberately spends its EOA's balance. Amounts returned by
   callees are not automatically swept as refunds; scripts must dispose of those assets.
-- **Signature malleability** is irrelevant to replay (nonces), but a low-`s` check is not
-  enforced; do not use the signature bytes as an identifier.
+- **Signature malleability.** `SevenSevenZeroTwoCaller` enforces EIP-2 low-`s` and `v ∈ {27, 28}` in
+  `_recover`, and nonces prevent replay. Even so, do not use raw signature bytes as an identifier.
 - **The Rust builder** covers scalar chaining and one dynamic value per call. Nested references
   and element access are JS-only.
 
@@ -209,34 +211,25 @@ access (26,490 → 26,495 at zero; 6,590 → 6,595 with initialized, warm nonce 
 intentional delegate hardening cost; write-executor gas did not increase.
 These are workload-specific receipts and measurements, not universal gas estimates.
 
-| Contract | CREATE2 address checked on the fork |
+Latest rehearsal (v3 1-arg packed `bytes script` ABI, 2026-12-27): Ethereum block **26,725,169**,
+local chain 31337, Anvil hardfork `Bpo1`. The 0.1 ETH multi-protocol swap (ETH -> WETH -> DAI ->
+USDC) used **297,182 gas**; authorization/self-call used **86,150 gas**; first signed batch used
+**75,468 gas**; subsequent signed batch used **61,766 gas**. On the Solidity mainnet-fork WETH +
+Uniswap V2 swap, `MulticallScripter` used **110,840 gas** vs **120,246 gas** for Multicall3.
+
+| Contract | Predicted CREATE2 address (current build) |
 |---|---|
-| `MulticallScripter` | `0xe9Ac863E40A25d460299Bc1c514fd798020574cc` |
-| `MulticallScripterReadOnly` | `0xdf9e2601030184F463DB25D57be30cE1E035cEF8` |
-| `SevenSevenZeroTwoCaller` | `0x1D0E0C2bAd56212c16c2a64dB2A6cF2A7e20c03B` |
+| `MulticallScripter` | `0x039eb5FAE17c74af717Cc91FFc47eDe5D47CFd6B` |
+| `MulticallScripterReadOnly` | `0x8396Ba14EBA7Fc4F2C9608786b51C67097c1CBE9` |
+| `SevenSevenZeroTwoCaller` | `0x68c9d53c0d8287ED52Fde02fe35D5283c7607a6a` |
 
-Runtime code hashes for this tested build:
-
-```text
-MulticallScripter: 0xaae6b023e1b63db280bf39a5caf8393a7c5c641f22deea06f3d617ec92ca44d3
-MulticallScripterReadOnly: 0xc69d894479aeddc65682897328b79041d583c41ca6477a52b1b26a89225e6940
-SevenSevenZeroTwoCaller: 0x3b4eb5a03f2bbcdf18d564848190b265dd59d8411f5431e7beaabbcfa60ff665
-```
-
-**Superseded build — the rehearsal above has not been re-run.** A later change set (ERC-1271 and
-token-receiver support plus `invalidateNonces` on the delegate; scratch-space ETH accounting and
-self-refund skipping in the executor) changes all three runtimes. Same compiler settings:
+Runtime code hashes for the current build:
 
 ```text
-MulticallScripter: 0x725350d449c04afde8eb3b15c68e6c492b1eb794b6f18f8edc42219b82a61d9e
-MulticallScripterReadOnly: 0x7696fbbf3b981deb198cffe5cdea36c78d2432c7431bb2b5712ee840f1f2753b
-SevenSevenZeroTwoCaller: 0xae6a00e496f77ba0b49229bce1c8bdbba220230bd017bc6dc22ae992ce5f7663
+MulticallScripter: 0xd3b0010e303bbe805ece6e92fcd9bc00c7e9a60030102ae17b44335ea6b42bd6
+MulticallScripterReadOnly: 0x95b855f78548b34a2c1b0da5403212ad27551cb29f64738bb61c635281eb1ee7
+SevenSevenZeroTwoCaller: 0x87dc3f3d05e6378f97fc7506f14ca1f8db1d437821dd0a117e71a01bab3bfcea
 ```
-
-Predicted CREATE2 addresses (computed, not yet checked on a fork): `MulticallScripter`
-`0x08Dfb35ad5BFB9D2600799997Fb66B26e730dD2a`, `MulticallScripterReadOnly`
-`0xe53302d56Ec35bd9eeE1d8cA4aAf2a2773fA72cD`, `SevenSevenZeroTwoCaller`
-`0x9a8e8798d639c7A2d64e801C2c800a300bEa1689`. Run `bash script/rehearse.sh` before relying on them.
 
 ### Compiler review and remaining release work
 

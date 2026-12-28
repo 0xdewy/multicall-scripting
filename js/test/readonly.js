@@ -13,10 +13,4 @@ numbers.with_length(3);
 const a = b.addCall(abi, target, "sumTwoNumbers", [numbers[0], numbers[1]]);
 b.addCall(abi, target, "sumTwoNumbers", [a, numbers[2]]);
 
-const out = b.build();
-console.log(JSON.stringify({
-    targets: out.targets,
-    offsets: out.offsets.map((o) => o.toString()),
-    calldatas: out.calldatas,
-    msgValues: out.msgValues.map((v) => v.toString()),
-}));
+console.log(JSON.stringify({ script: b.build() }));

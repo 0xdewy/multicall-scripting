@@ -1,20 +1,16 @@
 //! Transaction builder for multicall-scripting — Rust port of `js/index.js`.
 //!
 //! Composes a sequence of calls where a value returned by one call can be spliced into the
-//! calldata of a later call. Offsets are produced by [`multicall_scripter_codec`]; ABI encoding
-//! uses `alloy-dyn-abi` (the role viem plays in the JS layer).
-//!
-//! Positions are derived from the real ABI encoding, exactly as in the JS builder: return-data
-//! offsets from the canonical layout of the producing function's outputs, calldata targets by
-//! reading the head pointers of the encoded calldata.
+//! calldata or ETH value of a later call, emitting a single packed `bytes script` for
+//! `MulticallScripter.execute(bytes script)`.
 //!
 //! ## Supported (parity-tested against the JS layer)
-//! - scalar return values chained as scalar arguments, any number of calls apart
+//! - scalar return values chained as scalar arguments or dynamic `msg.value`, any number of calls apart
 //! - multiple scalar return values (tuple of statics), referenced positionally; a sole struct
 //!   output is flattened one level
 //! - a single dynamic (`bytes` / `string` / `T[]` of statics) return sized via
 //!   [`ReturnRef::with_length`]
-//! - state-changing calls with an indexed `msg.value`
+//! - up to 63 return-value splices per call, and unlimited calls with static or dynamic `msg.value`
 //!
 //! ## Not ported (use the JS builder)
 //! - a [`ReturnRef`] nested inside an array/tuple *argument* (top-level arguments only)
@@ -47,31 +43,25 @@ pub enum BuildError {
     Codec(#[from] codec::CodecError),
 }
 
-/// A reference to a value returned by a previously added call. Pass it as an [`Arg::Ref`] to a
-/// later `add_call` to chain it. Mirrors the JS descriptor object.
+/// A reference to a value returned by a previously added call. Pass it as [`Arg::Ref`] or
+/// [`MsgValue::Dynamic`] to a later `add_call` to chain it.
 #[derive(Debug, Clone)]
 pub struct ReturnRef {
     owner: Option<std::sync::Arc<()>>,
     call_index: usize,
-    /// byte offset of this value within the producing call's return data (for dynamic values:
-    /// the length word)
     offset: u64,
-    /// byte length to copy (32 for statics; length word + data for dynamics, set via `with_length`)
     size: u64,
     is_dynamic: bool,
     requires_length: bool,
-    /// static size of one element, for `T[]` returns (with_length counts elements)
     element_size: Option<u64>,
-    /// declared data length (bytes for bytes/string, elements for T[]) after `with_length`
     length: Option<u64>,
-    /// set when the value's position cannot be known before execution
     unsupported: Option<String>,
     ty: String,
 }
 
 impl ReturnRef {
     /// Construct a static return reference from raw fields. Used by the CLI, where references
-    /// arrive as `{callIndex, offset, size}` JSON (mirrors the cli.js ref contract).
+    /// arrive as `{callIndex, offset, size}` JSON.
     pub fn raw(call_index: usize, offset: u64, size: u64) -> Self {
         Self {
             owner: None,
@@ -83,13 +73,12 @@ impl ReturnRef {
             element_size: None,
             length: None,
             unsupported: None,
-            ty: String::new(),
+            ty: "ref".into(),
         }
     }
 
     /// Declare the runtime length of a dynamic return value: byte length for `bytes`/`string`,
-    /// element count for `T[]`. It must be exact. The original length word is copied; an incorrect declaration
-    /// can revert or make the consumer read adjacent arguments. This is not a runtime length check.
+    /// element count for `T[]`. It must be exact.
     pub fn with_length(mut self, n: u64) -> Self {
         if self.unsupported.is_some() {
             return self;
@@ -109,7 +98,9 @@ impl ReturnRef {
                 .and_then(|n| n.checked_add(32)),
         };
         match size {
-            Some(size) if self.offset + size <= u16::MAX as u64 => self.size = size,
+            Some(size) if self.offset <= codec::MAX_SPLICE_SRC && size <= codec::MAX_SPLICE_LEN => {
+                self.size = size
+            }
             _ => {
                 self.unsupported = Some("returnDataSize is too large".into());
                 return self;
@@ -127,104 +118,67 @@ pub enum Arg {
     Ref(ReturnRef),
 }
 
+/// ETH value for a call: either a static `U256` amount or a runtime-computed [`ReturnRef`].
+pub enum MsgValue {
+    Static(U256),
+    Dynamic(ReturnRef),
+}
+
+impl From<U256> for MsgValue {
+    fn from(value: U256) -> Self {
+        Self::Static(value)
+    }
+}
+
+impl From<ReturnRef> for MsgValue {
+    fn from(r: ReturnRef) -> Self {
+        Self::Dynamic(r)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TargetKind {
+    Arg,
+    Value,
+}
+
+#[derive(Clone, Copy)]
+struct LogicalSplice {
+    consumer: usize,
+    kind: TargetKind,
+    target_offset: u64,
+    src: u64,
+    len: u64,
+}
+
 struct Call {
     target: Address,
-    fn_calldata: Bytes,
-    calltype_flag: u8,
-    mem_targets: Vec<u64>,
-    result_lengths: Vec<u64>,
-    return_offsets: Vec<u64>,
-    msg_value: U256,
+    calldata: Bytes,
+    is_static: bool,
+    has_value: bool,
+    value: U256,
+    splices: Vec<LogicalSplice>,
 }
 
-/// One return-data copy: `size` bytes from return-data `offset` to `mem_target`.
-#[derive(Clone, Copy)]
-struct Slice {
-    mem_target: u64,
-    size: u64,
-    offset: u64,
-}
-
-impl Call {
-    /// Return-data slices, with slices contiguous in both the return data and the destination
-    /// merged into one copy (e.g. a struct or fixed array passed whole). Mirrors `mergeSlices`.
-    fn merged_slices(&self) -> Vec<Slice> {
-        let mut slices: Vec<Slice> = (0..self.mem_targets.len())
-            .map(|j| Slice {
-                mem_target: self.mem_targets[j],
-                size: self.result_lengths[j],
-                offset: self.return_offsets[j],
-            })
-            .collect();
-        slices.sort_by_key(|s| (s.offset, s.mem_target));
-        let mut merged: Vec<Slice> = Vec::with_capacity(slices.len());
-        for s in slices {
-            match merged.last_mut() {
-                Some(last)
-                    if last.offset + last.size == s.offset
-                        && last.mem_target + last.size == s.mem_target =>
-                {
-                    last.size += s.size
-                }
-                _ => merged.push(s),
+fn merge_logical_splices(splices: &[LogicalSplice]) -> Vec<LogicalSplice> {
+    let mut sorted = splices.to_vec();
+    sorted.sort_by_key(|s| (s.consumer, s.kind, s.src, s.target_offset));
+    let mut merged: Vec<LogicalSplice> = Vec::with_capacity(sorted.len());
+    for s in sorted {
+        match merged.last_mut() {
+            Some(last)
+                if last.consumer == s.consumer
+                    && last.kind == s.kind
+                    && last.src + last.len == s.src
+                    && last.target_offset + last.len == s.target_offset
+                    && last.len + s.len <= codec::MAX_SPLICE_LEN =>
+            {
+                last.len += s.len;
             }
+            _ => merged.push(s),
         }
-        merged
     }
-
-    /// The offset word for this call (call #`index`). Mirrors `encodeOffset`.
-    fn encode_offset(&self, index: usize, msg_value_index: u64) -> Result<U256, BuildError> {
-        let is_static = self.calltype_flag == codec::STATIC_CALL_FLAG;
-        let slices = self.merged_slices();
-        if slices.is_empty() {
-            return Ok(if is_static {
-                codec::static_call(U256::ZERO, U256::ZERO)?
-            } else {
-                codec::state_changing_call(msg_value_index)?
-            });
-        }
-        // One slice from the start of the return data: the regular layout has the call write it
-        // in place (cheaper than a partial copy, and not limited to 64 KiB).
-        if let [only] = slices.as_slice() {
-            if only.offset == 0 {
-                let (target, size) = (U256::from(only.mem_target), U256::from(only.size));
-                return Ok(if is_static {
-                    codec::static_call(target, size)?
-                } else {
-                    codec::state_changing_call_with_return(msg_value_index, target, size)?
-                });
-            }
-        }
-        if slices.len() > codec::PARTIAL_RETURN_VARS as usize {
-            return Err(BuildError::TooManyVars {
-                call: index,
-                count: slices.len(),
-            });
-        }
-        let mem_targets: Vec<u64> = slices.iter().map(|s| s.mem_target).collect();
-        let lengths: Vec<u64> = slices.iter().map(|s| s.size).collect();
-        let offsets: Vec<u64> = slices.iter().map(|s| s.offset).collect();
-        let return_data_size = slices.iter().map(|s| s.offset + s.size).max().unwrap_or(0);
-        Ok(if is_static {
-            codec::static_call_partial_return(&mem_targets, &lengths, &offsets, return_data_size)?
-        } else {
-            codec::call_partial_return(
-                msg_value_index,
-                &mem_targets,
-                &lengths,
-                &offsets,
-                return_data_size,
-            )?
-        })
-    }
-}
-
-#[derive(Debug, Default)]
-pub struct BuildOutput {
-    pub targets: Vec<Address>,
-    pub offsets: Vec<U256>,
-    pub calldatas: Bytes,
-    pub msg_values: Vec<U256>,
+    merged
 }
 
 #[derive(Default)]
@@ -238,6 +192,30 @@ impl TransactionBuilder {
         Self::default()
     }
 
+    fn validate_ref(&self, r: &ReturnRef) -> Result<(), BuildError> {
+        if r.owner
+            .as_ref()
+            .is_some_and(|owner| !std::sync::Arc::ptr_eq(owner, &self.owner))
+        {
+            return Err(BuildError::Unsupported(
+                "Return reference belongs to another builder".into(),
+            ));
+        }
+        if let Some(reason) = &r.unsupported {
+            return Err(BuildError::Unsupported(reason.clone()));
+        }
+        if r.is_dynamic && r.requires_length {
+            return Err(BuildError::RequiresLength { ty: r.ty.clone() });
+        }
+        if r.call_index >= self.calls.len()
+            || r.offset > codec::MAX_SPLICE_SRC
+            || r.size > codec::MAX_SPLICE_LEN
+        {
+            return Err(BuildError::Unsupported("Invalid return reference".into()));
+        }
+        Ok(())
+    }
+
     /// Mirrors `addCall`. Returns one [`ReturnRef`] per declared output (positional; a sole
     /// struct output is flattened into its components).
     pub fn add_call(
@@ -245,7 +223,7 @@ impl TransactionBuilder {
         function: &Function,
         target: Address,
         args: Vec<Arg>,
-        msg_value: U256,
+        msg_value: impl Into<MsgValue>,
     ) -> Result<Vec<ReturnRef>, BuildError> {
         if args.len() != function.inputs.len() {
             return Err(BuildError::ArgCountMismatch {
@@ -257,9 +235,28 @@ impl TransactionBuilder {
             function.state_mutability,
             StateMutability::Pure | StateMutability::View
         );
-        if is_static && msg_value > U256::ZERO {
-            return Err(BuildError::ValueOnStaticCall(function.name.clone()));
-        }
+        let msg_value = msg_value.into();
+        let (has_value, static_value, dynamic_value_ref) = match msg_value {
+            MsgValue::Static(v) => {
+                if is_static && v > U256::ZERO {
+                    return Err(BuildError::ValueOnStaticCall(function.name.clone()));
+                }
+                (v > U256::ZERO, v, None)
+            }
+            MsgValue::Dynamic(r) => {
+                if is_static {
+                    return Err(BuildError::ValueOnStaticCall(function.name.clone()));
+                }
+                if r.is_dynamic || r.size != 32 {
+                    return Err(BuildError::TypeMismatch {
+                        from: r.ty.clone(),
+                        to: "uint256".into(),
+                    });
+                }
+                self.validate_ref(&r)?;
+                (true, U256::ZERO, Some(r))
+            }
+        };
 
         let input_types: Vec<DynSolType> = function
             .inputs
@@ -271,20 +268,9 @@ impl TransactionBuilder {
             })
             .collect::<Result<_, _>>()?;
 
-        // Validate every reference before recording any splice.
         for (arg, ty) in args.iter().zip(&input_types) {
             let Arg::Ref(r) = arg else { continue };
-            if r.owner
-                .as_ref()
-                .is_some_and(|owner| !std::sync::Arc::ptr_eq(owner, &self.owner))
-            {
-                return Err(BuildError::Unsupported(
-                    "Return reference belongs to another builder".into(),
-                ));
-            }
-            if let Some(reason) = &r.unsupported {
-                return Err(BuildError::Unsupported(reason.clone()));
-            }
+            self.validate_ref(r)?;
             if r.is_dynamic != is_dynamic(ty)
                 || (if r.is_dynamic {
                     r.ty != ty.to_string()
@@ -297,16 +283,8 @@ impl TransactionBuilder {
                     to: ty.to_string(),
                 });
             }
-            if r.is_dynamic && r.requires_length {
-                return Err(BuildError::RequiresLength { ty: r.ty.clone() });
-            }
-            if r.call_index >= self.calls.len() || r.offset.checked_add(r.size).is_none() {
-                return Err(BuildError::Unsupported("Invalid return reference".into()));
-            }
         }
 
-        // literals use their value; refs a placeholder occupying exactly the space the spliced
-        // return data will take
         let values: Vec<DynSolValue> = args
             .iter()
             .zip(&input_types)
@@ -321,95 +299,82 @@ impl TransactionBuilder {
                 "literal argument does not match its ABI type".into(),
             ));
         }
-        let fn_calldata = encode_calldata(function, &values);
+        let calldata = encode_calldata(function, &values);
+        if calldata.len() as u64 > codec::MAX_ARGS_LEN {
+            return Err(BuildError::Codec(codec::CodecError::CalldataTooLarge));
+        }
 
-        // the executor resolves memTargets relative to the calldata of the call *after* the
-        // producer, so add the size of every call in between
-        let mut patches: Vec<(usize, Slice)> = Vec::new();
+        let consumer = self.calls.len();
+        let mut patches: Vec<(usize, LogicalSplice)> = Vec::new();
+        if let Some(r) = dynamic_value_ref {
+            patches.push((
+                r.call_index,
+                LogicalSplice {
+                    consumer,
+                    kind: TargetKind::Value,
+                    target_offset: 0,
+                    src: r.offset,
+                    len: r.size,
+                },
+            ));
+        }
+
         let mut head_pos = 4u64;
         for (arg, ty) in args.iter().zip(&input_types) {
             if let Arg::Ref(r) = arg {
                 let pos = if is_dynamic(ty) {
-                    4 + read_word(&fn_calldata, head_pos)
+                    4 + read_word(&calldata, head_pos)
                 } else {
                     head_pos
                 };
-                let distance: u64 = self.calls[r.call_index + 1..]
-                    .iter()
-                    .map(|c| region_size(&c.fn_calldata))
-                    .sum();
                 patches.push((
                     r.call_index,
-                    Slice {
-                        mem_target: distance + pos,
-                        size: r.size,
-                        offset: r.offset,
+                    LogicalSplice {
+                        consumer,
+                        kind: TargetKind::Arg,
+                        target_offset: pos,
+                        src: r.offset,
+                        len: r.size,
                     },
                 ));
             }
             head_pos += head_size(ty);
         }
 
-        // Check every producer can still encode its slices before recording anything, so a
-        // rejected call leaves the builder usable.
+        // Validate every affected producer before mutating state so a failed add_call is retryable.
         let mut producers: Vec<usize> = patches.iter().map(|(i, _)| *i).collect();
         producers.sort_unstable();
         producers.dedup();
         for index in producers {
-            let p = &self.calls[index];
-            let mut trial = Call {
-                target: p.target,
-                fn_calldata: Bytes::new(),
-                calltype_flag: p.calltype_flag,
-                mem_targets: p.mem_targets.clone(),
-                result_lengths: p.result_lengths.clone(),
-                return_offsets: p.return_offsets.clone(),
-                msg_value: p.msg_value,
-            };
+            let mut trial = self.calls[index].splices.clone();
             for (_, s) in patches.iter().filter(|(i, _)| *i == index) {
-                trial.mem_targets.push(s.mem_target);
-                trial.result_lengths.push(s.size);
-                trial.return_offsets.push(s.offset);
+                trial.push(*s);
             }
-            trial.encode_offset(index, 0)?;
+            let merged = merge_logical_splices(&trial);
+            if merged.len() as u64 > codec::MAX_SPLICES {
+                return Err(BuildError::TooManyVars {
+                    call: index,
+                    count: merged.len(),
+                });
+            }
         }
-        // each call with msg.value takes one `values` entry; the index field is 8 bits
-        if msg_value > U256::ZERO
-            && self
-                .calls
-                .iter()
-                .filter(|c| c.msg_value > U256::ZERO)
-                .count()
-                >= 0xFF
-        {
-            return Err(BuildError::Codec(codec::CodecError::MsgValueIndexTooLarge));
-        }
+
         for (index, s) in patches {
-            let producing = &mut self.calls[index];
-            producing.mem_targets.push(s.mem_target);
-            producing.result_lengths.push(s.size);
-            producing.return_offsets.push(s.offset);
+            self.calls[index].splices.push(s);
         }
 
         self.calls.push(Call {
             target,
-            fn_calldata,
-            calltype_flag: if is_static {
-                codec::STATIC_CALL_FLAG
-            } else {
-                codec::CALL_FLAG
-            },
-            mem_targets: Vec::new(),
-            result_lengths: Vec::new(),
-            return_offsets: Vec::new(),
-            msg_value,
+            calldata,
+            is_static,
+            has_value,
+            value: static_value,
+            splices: Vec::new(),
         });
 
         self.build_function_outputs(function)
     }
 
-    /// Lays out the outputs of the call just pushed. Outputs form a tuple at byte 0 of the return
-    /// data; a sole struct output is flattened one level (behind its pointer word if dynamic).
     fn build_function_outputs(&self, function: &Function) -> Result<Vec<ReturnRef>, BuildError> {
         let call_index = self.calls.len() - 1;
         let (params, base): (Vec<&Param>, u64) = match function.outputs.as_slice() {
@@ -473,29 +438,70 @@ impl TransactionBuilder {
         Ok(refs)
     }
 
-    /// Mirrors `build()`. Produces `(targets, offsets, calldatas, msgValues)`.
-    pub fn build(&self) -> Result<BuildOutput, BuildError> {
-        let mut out = BuildOutput::default();
-        let mut packed = Vec::new();
+    /// Build the packed `bytes script` for `MulticallScripter.execute(bytes script)`.
+    pub fn build(&self) -> Result<Bytes, BuildError> {
+        let merged_per_call: Vec<Vec<LogicalSplice>> = self
+            .calls
+            .iter()
+            .map(|c| merge_logical_splices(&c.splices))
+            .collect();
 
-        for (call_index, call) in self.calls.iter().enumerate() {
-            out.targets.push(call.target);
-            packed.extend_from_slice(&U256::from(call.fn_calldata.len()).to_be_bytes::<32>());
-            packed.extend_from_slice(&call.fn_calldata);
-            packed.resize(packed.len().div_ceil(32) * 32, 0);
-
-            let mut msg_value_index = 0;
-            if call.msg_value > U256::ZERO {
-                out.msg_values.push(call.msg_value);
-                msg_value_index = out.msg_values.len() as u64;
-            }
-            let offset = call.encode_offset(call_index, msg_value_index)?;
-
-            out.offsets.push(offset);
+        let mut rec_start = Vec::with_capacity(self.calls.len());
+        let mut rec_end = Vec::with_capacity(self.calls.len());
+        let mut cursor = 0usize;
+        for (c, merged) in self.calls.iter().zip(&merged_per_call) {
+            rec_start.push(cursor);
+            let size = codec::HEADER_BYTES
+                + if c.has_value { codec::VALUE_BYTES } else { 0 }
+                + codec::ARGS_LEN_BYTES
+                + c.calldata.len()
+                + merged.len() * codec::SPLICE_BYTES;
+            cursor += size;
+            rec_end.push(cursor);
         }
 
-        out.calldatas = packed.into();
-        Ok(out)
+        let mut records = Vec::with_capacity(self.calls.len());
+        for (i, (c, merged)) in self.calls.iter().zip(&merged_per_call).enumerate() {
+            let mut splices = Vec::with_capacity(merged.len());
+            for s in merged {
+                let consumer = &self.calls[s.consumer];
+                let abs_dest = match s.kind {
+                    TargetKind::Value => rec_start[s.consumer] + codec::HEADER_BYTES,
+                    TargetKind::Arg => {
+                        rec_start[s.consumer]
+                            + codec::HEADER_BYTES
+                            + if consumer.has_value {
+                                codec::VALUE_BYTES
+                            } else {
+                                0
+                            }
+                            + codec::ARGS_LEN_BYTES
+                            + s.target_offset as usize
+                    }
+                };
+                let rel_dest = abs_dest
+                    .checked_sub(rec_end[i])
+                    .ok_or(BuildError::Codec(codec::CodecError::SpliceDestTooLarge))?;
+                if rel_dest as u64 > codec::MAX_SPLICE_DEST {
+                    return Err(BuildError::Codec(codec::CodecError::SpliceDestTooLarge));
+                }
+                splices.push(codec::Splice {
+                    dest: rel_dest as u32,
+                    src: s.src as u16,
+                    len: s.len as u16,
+                });
+            }
+            records.push(codec::CallRecord {
+                target: c.target,
+                calldata: c.calldata.clone(),
+                is_static: c.is_static,
+                has_value: c.has_value,
+                value: c.value,
+                splices,
+            });
+        }
+
+        Ok(codec::encode_script(&records)?)
     }
 }
 
@@ -506,18 +512,11 @@ fn encode_calldata(function: &Function, values: &[DynSolValue]) -> Bytes {
     Bytes::from(data)
 }
 
-/// bytes a call occupies in the executor's calldata region: [length word][data padded to 32]
-fn region_size(calldata: &Bytes) -> u64 {
-    32 + (calldata.len() as u64).div_ceil(32) * 32
-}
-
 fn read_word(data: &Bytes, pos: u64) -> u64 {
     let pos = pos as usize;
     let word = U256::from_be_slice(&data[pos..pos + 32]);
     u64::try_from(word).expect("head pointer fits in u64")
 }
-
-// ---- layout helpers over DynSolType (inputs) ----
 
 fn is_dynamic(ty: &DynSolType) -> bool {
     match ty {
@@ -543,8 +542,6 @@ fn head_size(ty: &DynSolType) -> u64 {
         static_size(ty)
     }
 }
-
-// ---- layout helpers over ABI Params (outputs) ----
 
 fn array_suffix(ty: &str) -> Option<(&str, Option<usize>)> {
     let open = ty.rfind('[')?;
@@ -599,9 +596,6 @@ fn param_head_size(p: &Param) -> u64 {
     }
 }
 
-/// Placeholder value for a dynamic ref argument, sized to `n` so its calldata layout (and thus the
-/// reserved splice region) matches the JS builder byte-for-byte: `string` -> `n` spaces, `bytes`
-/// -> `n` zero bytes, `T[]` -> `n` default elements.
 fn placeholder_value(ty: &DynSolType, n: u64) -> DynSolValue {
     let n = n as usize;
     match ty {

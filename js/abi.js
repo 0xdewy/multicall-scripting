@@ -12,5 +12,9 @@ export function loadABI(path) {
     }
   }
   const artifact = JSON.parse(content);
-  return Array.isArray(artifact) ? artifact : artifact.abi;
+  const abi = Array.isArray(artifact) ? artifact : artifact?.abi;
+  if (!Array.isArray(abi)) {
+    throw new Error(`ABI file ${path} must be a JSON array or a Foundry artifact with an abi array`);
+  }
+  return abi;
 }

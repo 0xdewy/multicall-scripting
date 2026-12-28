@@ -75,31 +75,18 @@ contract ReentrantCaller is CallBuilder {
     }
 
     function nested(uint256 n) external returns (uint256) {
-        address[] memory ts = new address[](1);
-        ts[0] = address(target);
-        uint256[] memory os = new uint256[](1);
-        os[0] = stateChangingCall();
-        bytes[] memory cs = new bytes[](1);
-        cs[0] = abi.encodeCall(target.add, (n));
-        executor.execute(ts, os, pack(cs), new uint256[](0));
+        executor.execute(encodeCall(address(target), abi.encodeCall(target.add, (n))));
         return n + 1;
     }
 
     function refundBatch() external payable {
-        executor.execute{value: msg.value}(new address[](0), new uint256[](0), hex"", new uint256[](0));
+        executor.execute{value: msg.value}(hex"");
     }
 
     receive() external payable {
         ++refunds;
-        address[] memory ts = new address[](1);
-        ts[0] = address(target);
-        uint256[] memory os = new uint256[](1);
-        os[0] = stateChangingCall(1);
-        bytes[] memory cs = new bytes[](1);
-        cs[0] = abi.encodeCall(target.add, (11));
-        uint256[] memory vs = new uint256[](1);
-        vs[0] = msg.value / 2;
-        executor.execute{value: vs[0]}(ts, os, pack(cs), vs);
+        uint256 half = msg.value / 2;
+        executor.execute{value: half}(encodeCall(address(target), abi.encodeCall(target.add, (11)), half));
     }
 
     function setReplay(address account, bytes memory data) external {
@@ -129,10 +116,6 @@ contract AdversarialTest is Test, CallBuilder {
     MulticallScripter executor;
     MulticallScripterReadOnly reader;
     AttackTarget target;
-    address[] ts;
-    uint256[] os;
-    bytes[] cs;
-    uint256[] vs;
 
     function setUp() public {
         executor = new MulticallScripter();
@@ -140,20 +123,19 @@ contract AdversarialTest is Test, CallBuilder {
         target = new AttackTarget();
         vm.deal(address(this), 100 ether);
     }
+
     receive() external payable {}
 
-    function testFuzz_static_context_blocks_every_stateful_opcode(uint8 op, uint8 flag) public {
+    function testFuzz_static_context_blocks_every_stateful_opcode(uint8 op, bool isStatic) public {
         op = uint8(bound(op, 0, 5));
-        flag = uint8(bound(flag, 0, 3));
-        ts.push(address(target));
-        cs.push(abi.encodeCall(target.forbiddenUnderStatic, (op)));
-        uint256[4] memory flags = [uint256(0xff), 0xfe, 0xfc, 0xfb];
-        os.push(flags[flag] << 248);
+        bytes memory cd = abi.encodeCall(target.forbiddenUnderStatic, (op));
+        bytes memory script = isStatic ? encodeStatic(address(target), cd) : encodeCall(address(target), cd);
         vm.expectRevert();
-        reader.execute{gas: 150_000}(ts, os, pack(cs), vs);
-        os[0] = staticCall(0, 0);
+        reader.execute{gas: 150_000}(script);
+
+        bytes memory staticScript = encodeStatic(address(target), cd);
         vm.expectRevert();
-        executor.execute{gas: 150_000}(ts, os, pack(cs), vs);
+        executor.execute{gas: 150_000}(staticScript);
         assertEq(target.total(), 0);
         assertEq(address(target).balance, 0);
     }
@@ -164,15 +146,12 @@ contract AdversarialTest is Test, CallBuilder {
         for (uint256 i; i < length; ++i) {
             reason[i] = seed[i % 32];
         }
-        ts.push(address(target));
-        os.push(stateChangingCall(1));
-        cs.push(abi.encodeCall(target.add, (42)));
-        vs.push(1 ether);
-        ts.push(address(target));
-        os.push(stateChangingCall());
-        cs.push(abi.encodeCall(target.revertBytes, (reason)));
-        bytes memory data = abi.encodeCall(executor.execute, (ts, os, pack(cs), vs));
-        (bool ok, bytes memory returned) = address(executor).call{value: 2 ether}(data);
+        bytes memory script = bytes.concat(
+            encodeCall(address(target), abi.encodeCall(target.add, (42)), 1 ether),
+            encodeCall(address(target), abi.encodeCall(target.revertBytes, (reason)))
+        );
+        (bool ok, bytes memory returned) =
+            address(executor).call{value: 2 ether}(abi.encodeCall(executor.execute, (script)));
         assertFalse(ok);
         assertEq(returned, reason);
         assertEq(target.calls(), 0);
@@ -180,23 +159,23 @@ contract AdversarialTest is Test, CallBuilder {
         assertEq(address(target).balance, 0);
         assertEq(address(executor).balance, 0);
         assertEq(address(this).balance, 100 ether);
-        // The reader's first call must itself be a read so we actually reach the reverting call.
-        cs[0] = hex"112233";
-        os[0] = staticCall(0, 0);
-        (ok, returned) = address(reader).staticcall(abi.encodeCall(reader.execute, (ts, os, pack(cs), vs)));
+
+        bytes memory readScript = bytes.concat(
+            encodeStatic(address(target), hex"112233"),
+            encodeStatic(address(target), abi.encodeCall(target.revertBytes, (reason)))
+        );
+        (ok, returned) = address(reader).staticcall(abi.encodeCall(reader.execute, (readScript)));
         assertFalse(ok);
         assertEq(returned, reason);
     }
 
     function test_nested_execute_does_not_corrupt_outer_splice() public {
         ReentrantCaller reentrant = new ReentrantCaller(executor, target);
-        ts.push(address(reentrant));
-        os.push(stateChangingCall(0, 4, 32));
-        cs.push(abi.encodeCall(reentrant.nested, (7)));
-        ts.push(address(target));
-        os.push(stateChangingCall());
-        cs.push(abi.encodeCall(target.add, (0)));
-        executor.execute(ts, os, pack(cs), vs);
+        bytes memory script = bytes.concat(
+            encodeCall(address(reentrant), abi.encodeCall(reentrant.nested, (7)), 0, uint24(CD_OFFSET + 4), 0, 32),
+            encodeCall(address(target), abi.encodeCall(target.add, (0)))
+        );
+        executor.execute(script);
         assertEq(target.calls(), 2);
         assertEq(target.total(), 15);
     }
@@ -218,14 +197,11 @@ contract AdversarialTest is Test, CallBuilder {
         vm.etch(eoa, address(new SevenSevenZeroTwoCaller()).code);
         SevenSevenZeroTwoCaller account = SevenSevenZeroTwoCaller(payable(eoa));
         ReentrantCaller reentrant = new ReentrantCaller(executor, target);
-        ts.push(address(reentrant));
-        os.push(stateChangingCall());
-        cs.push(abi.encodeCall(reentrant.replay, ()));
+        bytes memory script = encodeCall(address(reentrant), abi.encodeCall(reentrant.replay, ()));
         uint256 deadline = block.timestamp + 100;
-        bytes32 digest = account.hashExecute(ts, os, pack(cs), vs, 0, deadline);
+        bytes32 digest = account.hashExecute(script, 0, deadline);
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(key, digest);
-        bytes memory batch =
-            abi.encodeCall(account.executeWithSignature, (ts, os, pack(cs), vs, deadline, abi.encodePacked(r, s, v)));
+        bytes memory batch = abi.encodeCall(account.executeWithSignature, (script, deadline, abi.encodePacked(r, s, v)));
         reentrant.setReplay(eoa, batch);
         (bool ok,) = eoa.call(batch);
         assertTrue(ok);
@@ -235,37 +211,30 @@ contract AdversarialTest is Test, CallBuilder {
 
     function test_forced_eth_is_publicly_spendable() public {
         new ForcedEther{value: 1 ether}(payable(address(executor)));
-        ts.push(address(target));
-        os.push(stateChangingCall(1));
-        cs.push(abi.encodeCall(target.add, (1)));
-        vs.push(1 ether);
+        bytes memory script = encodeCall(address(target), abi.encodeCall(target.add, (1)), 1 ether);
         vm.prank(address(0xBAD));
-        executor.execute(ts, os, pack(cs), vs);
+        executor.execute(script);
         assertEq(address(executor).balance, 0);
         assertEq(address(target).balance, 1 ether);
     }
 
     function test_reader_and_writer_have_distinct_caller_contexts() public {
         address echo = address(new EchoTarget());
-        ts.push(address(target));
-        os.push(staticCall(0, 32));
-        cs.push(abi.encodeCall(target.caller, ()));
-        ts.push(echo);
-        os.push(staticCall(0, 0));
-        cs.push(abi.encode(uint256(0)));
-        bytes[] memory result = reader.execute(ts, os, pack(cs), vs);
+        bytes memory script = bytes.concat(
+            encodeStatic(address(target), abi.encodeCall(target.caller, ()), uint24(CD_OFFSET), 0, 32),
+            encodeStatic(echo, abi.encode(uint256(0)))
+        );
+        bytes[] memory result = reader.execute(script);
         assertEq(result[0], abi.encode(address(reader)));
         assertEq(result[1], result[0]);
         vm.expectCall(echo, abi.encode(address(executor)));
-        executor.execute(ts, os, pack(cs), vs);
+        executor.execute(script);
     }
 
     function test_false_return_is_data_not_a_revert() public {
-        ts.push(address(target));
-        os.push(stateChangingCall());
-        cs.push(abi.encodeCall(target.returnFalse, ()));
-        executor.execute(ts, os, pack(cs), vs);
-        bytes[] memory result = reader.execute(ts, os, pack(cs), vs);
+        bytes memory script = encodeCall(address(target), abi.encodeCall(target.returnFalse, ()));
+        executor.execute(script);
+        bytes[] memory result = reader.execute(script);
         assertFalse(abi.decode(result[0], (bool)));
     }
 
@@ -276,88 +245,109 @@ contract AdversarialTest is Test, CallBuilder {
         deal(address(token), victim, 10 ether);
         vm.prank(victim);
         token.approve(address(executor), 10 ether);
-        ts.push(address(token));
-        os.push(stateChangingCall());
-        cs.push(abi.encodeCall(token.transferFrom, (victim, thief, 10 ether)));
+        bytes memory script = encodeCall(address(token), abi.encodeCall(token.transferFrom, (victim, thief, 10 ether)));
         vm.prank(thief);
-        executor.execute(ts, os, pack(cs), vs);
+        executor.execute(script);
         assertEq(token.balanceOf(victim), 0);
         assertEq(token.balanceOf(thief), 10 ether);
     }
 
     function test_false_return_can_be_checked_explicitly_and_roll_back() public {
-        ts.push(address(target));
-        os.push(stateChangingCall());
-        cs.push(abi.encodeCall(target.add, (42)));
-        ts.push(address(target));
-        os.push(stateChangingCall(0, 4, 32));
-        cs.push(abi.encodeCall(target.returnFalse, ()));
-        ts.push(address(target));
-        os.push(stateChangingCall());
-        cs.push(abi.encodeCall(target.requireTrue, (true)));
+        bytes memory script = bytes.concat(
+            encodeCall(address(target), abi.encodeCall(target.add, (42))),
+            encodeCall(address(target), abi.encodeCall(target.returnFalse, ()), 0, uint24(CD_OFFSET + 4), 0, 32),
+            encodeCall(address(target), abi.encodeCall(target.requireTrue, (true)))
+        );
         vm.expectRevert(bytes("Operation returned false"));
-        executor.execute(ts, os, pack(cs), vs);
+        executor.execute(script);
         assertEq(target.calls(), 0);
         assertEq(target.total(), 0);
     }
 
     function test_wrong_dynamic_length_can_consume_an_adjacent_argument() public {
-        ts.push(address(target));
-        ts.push(address(target));
-        cs.push(abi.encodeCall(target.twoNumbers, ()));
-        // Equivalent to declaring with_length(1), though the producer returns two elements.
         uint256[] memory x = new uint256[](1);
         uint256[] memory y = new uint256[](1);
-        cs.push(abi.encodeCall(target.secondNumber, (x, y)));
-        uint256[] memory destinations = new uint256[](1);
-        uint256[] memory lengths = new uint256[](1);
-        uint256[] memory sources = new uint256[](1);
-        destinations[0] = 68; // selector + two argument head pointers
-        lengths[0] = 64; // original length word (2) plus first element
-        sources[0] = 32; // skip producer's ABI head pointer
-        os.push(staticCallPartialReturn(destinations, lengths, sources, 96));
-        os.push(staticCall(0, 0));
-        bytes[] memory observed = reader.execute(ts, os, pack(cs), vs);
-        assertEq(abi.decode(observed[1], (uint256)), 1); // reads y.length, NOT the real second value 77
-        // Compare the writer with the exact bytes independently reconstructed below.
+        bytes memory script = bytes.concat(
+            encodeStatic(address(target), abi.encodeCall(target.twoNumbers, ()), uint24(CD_OFFSET + 68), 32, 64),
+            encodeStatic(address(target), abi.encodeCall(target.secondNumber, (x, y)))
+        );
+        bytes[] memory observed = reader.execute(script);
+        assertEq(abi.decode(observed[1], (uint256)), 1);
         bytes memory consumed = abi.encodeCall(target.secondNumber, (x, y));
         assembly ("memory-safe") {
             mstore(add(consumed, 100), 2)
             mstore(add(consumed, 132), 42)
         }
         vm.expectCall(address(target), consumed);
-        executor.execute(ts, os, pack(cs), vs);
+        executor.execute(script);
     }
 
-    function testFuzz_mutated_frames_have_identical_success_semantics(uint256 seed, uint8 count) public {
+    function test_dynamic_value_exceeding_balance_reverts_and_rolls_back() public {
         address echo = address(new EchoTarget());
-        count = uint8(bound(count, 1, 8));
-        for (uint256 i; i < count; ++i) {
-            ts.push(echo);
-            os.push(staticCall(0, 0));
-            cs.push(abi.encode(seed, i));
-        }
-        bytes memory script = pack(cs);
-        uint256 choice = seed % 3;
-        if (choice == 0) {
-            uint256 at = (seed >> 8) % script.length;
-            script[at] ^= bytes1(uint8(seed >> 16));
-        } else if (choice == 1) {
-            os[(seed >> 8) % count] = seed & ~(uint256(0xff) << 240); // values intentionally ignored in both paths
-        } else {
-            assembly ("memory-safe") { mstore(add(script, 32), seed) }
-        }
-        (bool writeOk,) = address(executor).call(abi.encodeCall(executor.execute, (ts, os, script, vs)));
-        (bool readOk, bytes memory result) =
-            address(reader).staticcall(abi.encodeCall(reader.execute, (ts, os, script, vs)));
-        assertEq(writeOk, readOk);
-        if (readOk) {
-            bytes[] memory actual = abi.decode(result, (bytes[]));
-            assertEq(actual.length, count);
-            for (uint256 i; i < count; ++i) {
-                vm.expectCall(echo, actual[i]);
-            }
-            executor.execute(ts, os, script, vs);
-        }
+        bytes memory script = bytes.concat(
+            encodeCall(address(target), abi.encodeCall(target.add, (42))),
+            encodeStatic(echo, abi.encode(type(uint256).max), uint24(HEADER_BYTES), 0, 32),
+            encodeDynamicValueCall(address(target), abi.encodeCall(target.add, (1)))
+        );
+
+        uint256 beforeBal = address(this).balance;
+        vm.expectRevert();
+        executor.execute{value: 1 ether}(script);
+        assertEq(target.calls(), 0);
+        assertEq(target.total(), 0);
+        assertEq(address(executor).balance, 0);
+        assertEq(address(this).balance, beforeBal);
+    }
+
+    function test_dynamic_value_and_spliced_arg_together() public {
+        uint256 amt = 0.3 ether;
+        address echo = address(new EchoTarget());
+
+        Splice[] memory s0 = new Splice[](2);
+        s0[0] = Splice(uint24(HEADER_BYTES), 0, 32); // call 1 inline ETH value
+        s0[1] = Splice(uint24(HEADER_BYTES + VALUE_BYTES + ARGS_LEN_BYTES + 4), 0, 32); // call 1 uint256 arg
+
+        Splice[] memory s1 = new Splice[](1);
+        s1[0] = Splice(uint24(CD_OFFSET + 4), 0, 32);
+
+        bytes memory script = bytes.concat(
+            encodeStatic(echo, abi.encode(amt), s0),
+            encodeRecord(address(target), abi.encodeCall(target.add, (0)), false, true, 0, s1),
+            encodeCall(address(target), abi.encodeCall(target.add, (0)))
+        );
+
+        uint256 beforeBal = address(this).balance;
+        executor.execute{value: 1 ether}(script);
+        assertEq(target.calls(), 2);
+        assertEq(target.total(), amt + (amt + 1));
+        assertEq(address(target).balance, amt);
+        assertEq(address(executor).balance, 0);
+        assertEq(beforeBal - address(this).balance, amt);
+    }
+
+    function test_7702_signed_inline_value_cannot_be_tampered() public {
+        uint256 key = 0xB0B;
+        address eoa = vm.addr(key);
+        vm.etch(eoa, address(new SevenSevenZeroTwoCaller()).code);
+        vm.deal(eoa, 5 ether);
+        SevenSevenZeroTwoCaller account = SevenSevenZeroTwoCaller(payable(eoa));
+
+        bytes memory script = encodeCall(address(target), abi.encodeCall(target.add, (7)), 1 ether);
+        uint256 deadline = block.timestamp + 100;
+        bytes32 digest = account.hashExecute(script, 0, deadline);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(key, digest);
+        bytes memory sig = abi.encodePacked(r, s, v);
+
+        bytes memory tampered = bytes.concat(script);
+        tampered[HEADER_BYTES + 31] ^= 0x01;
+        vm.expectRevert(SevenSevenZeroTwoCaller.InvalidSignature.selector);
+        account.executeWithSignature(tampered, deadline, sig);
+        assertEq(account.nonce(), 0);
+
+        account.executeWithSignature(script, deadline, sig);
+        assertEq(account.nonce(), 1);
+        assertEq(target.total(), 7);
+        assertEq(address(target).balance, 1 ether);
+        assertEq(eoa.balance, 4 ether);
     }
 }

@@ -29,6 +29,7 @@ describe("build vectors", () => {
             "static_no_consumer",
             "static_tuple_then_ref",
             "consumer_two_calls_later",
+            "dynamic_msg_value",
         ]) {
             expect(names).toContain(expected);
         }

@@ -48,10 +48,4 @@ b.addCall(abi, target, "sumPairs", [[{ nA: pairs2[0].nA, nB: pairs2[0].nB }, { n
 const [, fixed] = b.addCall(abi, target, "getCountAndFixed", []);
 b.addCall(abi, target, "setFixed", [fixed]);
 
-const out = b.build();
-console.log(JSON.stringify({
-    targets: out.targets,
-    offsets: out.offsets.map((o) => o.toString()),
-    calldatas: out.calldatas,
-    msgValues: out.msgValues.map((v) => v.toString()),
-}));
+console.log(JSON.stringify({ script: b.build() }));

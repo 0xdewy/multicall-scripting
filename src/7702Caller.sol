@@ -5,7 +5,7 @@ import {MulticallScripter} from "./MulticallScripter.sol";
 
 /// @title SevenSevenZeroTwoCaller
 /// @notice EIP-7702 delegate: an EOA that designates this code can run a MulticallScripter batch
-/// as itself — its own balance, allowances and msg.sender — with return-value chaining.
+/// as itself (its own balance, allowances and msg.sender) with return-value chaining.
 ///
 /// Two entry points, both authorised by the EOA's own key and nothing else:
 ///  - `execute`: the EOA sends a transaction to itself (msg.sender == address(this)).
@@ -19,7 +19,7 @@ import {MulticallScripter} from "./MulticallScripter.sol";
 /// Delegation gives the EOA code, and many protocols treat any address with code as a contract:
 /// Permit2, Seaport and similar verify its signatures through ERC-1271, and ERC-721 / ERC-1155
 /// safe transfers call receiver hooks. The account implements both so it keeps working with them:
-/// `isValidSignature` accepts exactly the signatures the EOA key would pass with `ecrecover`.
+/// `isValidSignature` accepts low-`s` 65-byte and EIP-2098 64-byte signatures from the EOA key.
 contract SevenSevenZeroTwoCaller is MulticallScripter {
     /// @dev 0x82b42900
     error Unauthorized();
@@ -33,8 +33,8 @@ contract SevenSevenZeroTwoCaller is MulticallScripter {
     bytes32 private constant DOMAIN_TYPEHASH =
         keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
     bytes32 private constant NAME_HASH = keccak256("MulticallScripter7702");
-    bytes32 private constant VERSION_HASH = keccak256("3");
-    bytes32 public constant EXECUTE_TYPEHASH = keccak256("Execute(bytes32 batchHash,uint256 nonce,uint256 deadline)");
+    bytes32 private constant VERSION_HASH = keccak256("4");
+    bytes32 public constant EXECUTE_TYPEHASH = keccak256("Execute(bytes32 scriptHash,uint256 nonce,uint256 deadline)");
 
     // ERC-7201: keccak256(abi.encode(uint256(keccak256(namespace)) - 1)) & ~bytes32(uint256(0xff)).
     // Namespace: multicall-scripting.7702.nonce. Avoid collisions with other delegates' slot zero.
@@ -55,8 +55,8 @@ contract SevenSevenZeroTwoCaller is MulticallScripter {
         assembly ("memory-safe") { sstore(NONCE_SLOT, newNonce) }
     }
 
-    /// @notice ERC-1271. Valid exactly when the account's own key signed `hash` (65-byte or
-    /// EIP-2098 64-byte signature), matching what an undelegated EOA passes via `ecrecover`.
+    /// @notice ERC-1271. Valid when the account's own key signed `hash` with a low-`s` 65-byte
+    /// (v in {0, 1, 27, 28}) or EIP-2098 64-byte signature.
     function isValidSignature(bytes32 hash, bytes calldata signature) external view returns (bytes4) {
         return _recover(hash, signature) == address(this) ? bytes4(0x1626ba7e) : bytes4(0xffffffff);
     }
@@ -81,26 +81,17 @@ contract SevenSevenZeroTwoCaller is MulticallScripter {
     }
 
     /// @notice Run a batch as this account. Only the account itself may call (EOA self-call).
-    function execute(
-        address[] calldata targets,
-        uint256[] calldata offsets,
-        bytes calldata calldatas,
-        uint256[] calldata values
-    ) public payable override {
+    function execute(bytes calldata script) public payable override {
         if (msg.sender != address(this)) revert Unauthorized();
-        super.execute(targets, offsets, calldatas, values);
+        super.execute(script);
     }
 
     /// @notice Run a batch that this account signed. Callable by anyone before `deadline`.
-    /// @dev The signature covers the decoded targets, offsets, packed calldata and values.
-    /// Re-encoding those same inputs is harmless; changing any input invalidates the signature.
-    /// Each signature is usable exactly once. Domain version 3 separates the namespaced nonce
-    /// from earlier releases' slot-zero nonce. Removing delegation does not cancel signatures.
+    /// @dev The signature covers the entire packed `script` buffer. Each signature is usable
+    /// exactly once. Domain version 4 separates the 1-arg packed script format from earlier
+    /// releases. Removing delegation does not cancel signatures.
     function executeWithSignature(
-        address[] calldata targets,
-        uint256[] calldata offsets,
-        bytes calldata calldatas,
-        uint256[] calldata values,
+        bytes calldata script,
         uint256 deadline,
         bytes calldata signature
     ) external payable {
@@ -108,22 +99,18 @@ contract SevenSevenZeroTwoCaller is MulticallScripter {
         uint256 currentNonce = nonce();
         uint256 nextNonce = currentNonce + 1;
         assembly ("memory-safe") { sstore(NONCE_SLOT, nextNonce) }
-        bytes32 digest = hashExecute(targets, offsets, calldatas, values, currentNonce, deadline);
+        bytes32 digest = hashExecute(script, currentNonce, deadline);
         if (_recover(digest, signature) != address(this)) revert InvalidSignature();
-        super.execute(targets, offsets, calldatas, values);
+        super.execute(script);
     }
 
     /// @notice EIP-712 digest a signer must sign for `executeWithSignature`.
     function hashExecute(
-        address[] calldata targets,
-        uint256[] calldata offsets,
-        bytes calldata calldatas,
-        uint256[] calldata values,
+        bytes calldata script,
         uint256 nonce_,
         uint256 deadline
     ) public view returns (bytes32) {
-        bytes32 batchHash = keccak256(abi.encode(targets, offsets, calldatas, values));
-        bytes32 structHash = keccak256(abi.encode(EXECUTE_TYPEHASH, batchHash, nonce_, deadline));
+        bytes32 structHash = keccak256(abi.encode(EXECUTE_TYPEHASH, keccak256(script), nonce_, deadline));
         return keccak256(abi.encodePacked("\x19\x01", domainSeparator(), structHash));
     }
 
@@ -133,8 +120,9 @@ contract SevenSevenZeroTwoCaller is MulticallScripter {
         return keccak256(abi.encode(DOMAIN_TYPEHASH, NAME_HASH, VERSION_HASH, block.chainid, address(this)));
     }
 
-    /// @dev Signer of `digest`, or address(0) for a malformed or invalid signature. Accepts 65-byte
-    /// [r][s][v] (v may be 0/1 or 27/28) and EIP-2098 64-byte [r][yParity|s] signatures.
+    /// @dev Signer of `digest`, or address(0) for a malformed, malleable (high-s), or invalid
+    /// signature. Accepts 65-byte [r][s][v] (v may be 0/1 or 27/28) and EIP-2098 64-byte
+    /// [r][yParity|s] signatures.
     function _recover(bytes32 digest, bytes calldata signature) private pure returns (address) {
         bytes32 r;
         bytes32 s;
@@ -144,6 +132,7 @@ contract SevenSevenZeroTwoCaller is MulticallScripter {
             s = bytes32(signature[32:64]);
             v = uint8(signature[64]);
             if (v < 27) v += 27;
+            if (v != 27 && v != 28) return address(0);
         } else if (signature.length == 64) {
             r = bytes32(signature[0:32]);
             bytes32 vs = bytes32(signature[32:64]);
@@ -152,6 +141,8 @@ contract SevenSevenZeroTwoCaller is MulticallScripter {
         } else {
             return address(0);
         }
+        // EIP-2: reject malleable high-s signatures.
+        if (uint256(s) > 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0) return address(0);
         return ecrecover(digest, v, r, s);
     }
 }

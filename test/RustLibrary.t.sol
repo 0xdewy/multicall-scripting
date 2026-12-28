@@ -5,10 +5,8 @@ import {Test} from "forge-std/Test.sol";
 import {MulticallScripter} from "src/MulticallScripter.sol";
 import {Math, SimpleReturn} from "./Helpers.sol";
 
-// Authoritative Rust <-> Solidity parity: builds a return-value-chaining transaction with the Rust
-// CLI (crates/cli, the js/cli.js analogue) over FFI, executes it through the real contract, and
-// asserts the resulting on-chain state. This is the end-to-end check that Rust-built offsets are
-// decoded and spliced correctly by execute(). Requires `cargo` on PATH and ffi=true (foundry.toml).
+// Authoritative Rust <-> Solidity parity: builds a return-value-chaining script with the Rust
+// CLI (crates/cli) over FFI, executes it through the real contract, and asserts on-chain state.
 contract RustLibrary is Test {
     MulticallScripter multicall;
     Math math;
@@ -24,7 +22,6 @@ contract RustLibrary is Test {
         string memory addr = vm.toString(address(math));
         string memory abiPath = "out/Helpers.sol/Math.json";
 
-        // x = add(2, 2); y = add(2, x); setNum(y)  -> number() == 6
         string memory calls = string.concat(
             "[",
             _call(abiPath, addr, "add", '["2","2"]'),
@@ -35,42 +32,53 @@ contract RustLibrary is Test {
             "]"
         );
 
-        string[] memory inputs = new string[](9);
-        inputs[0] = "cargo";
-        inputs[1] = "run";
-        inputs[2] = "--manifest-path";
-        inputs[3] = "rust/Cargo.toml";
-        inputs[4] = "-q";
-        inputs[5] = "-p";
-        inputs[6] = "multicall-scripter-cli";
-        inputs[7] = "--";
-        inputs[8] = calls;
+        string memory json = _runRust(calls);
+        multicall.execute(vm.parseJsonBytes(json, ".script"));
 
-        bytes memory res = vm.ffi(inputs);
-        string memory json = string(res);
-
-        address[] memory targets = vm.parseJsonAddressArray(json, ".targets");
-        uint256[] memory offsets = vm.parseJsonUintArray(json, ".offsets");
-        bytes memory calldatas = vm.parseJsonBytes(json, ".calldatas");
-        uint256[] memory msgValues = vm.parseJsonUintArray(json, ".msgValues");
-
-        multicall.execute(targets, offsets, calldatas, msgValues);
-
-        // 2 + 2 => 4 ; 2 + 4 => 6 ; setNum(6)
         assertEq(math.number(), 6, "rust-built chain did not execute correctly");
     }
 
-    // On-chain proof of the msg.value branch (which the CLI ref contract can express): build a
-    // payable call carrying value via the Rust CLI, forward that value through execute(), and check
-    // it landed. setUintValue() sets `a = msg.value`.
     function test_rust_cli_value_call() public {
         uint256 sendValue = 0.5 ether;
         string memory addr = vm.toString(address(simpleReturn));
 
         string memory calls = string.concat(
-            "[", _callV("out/Helpers.sol/SimpleReturn.json", addr, "setUintValue", "[]", "500000000000000000"), "]"
+            "[", _callV("out/Helpers.sol/SimpleReturn.json", addr, "setUintValue", "[]", '"500000000000000000"'), "]"
         );
 
+        string memory json = _runRust(calls);
+        vm.deal(address(this), sendValue);
+        multicall.execute{value: sendValue}(vm.parseJsonBytes(json, ".script"));
+
+        assertEq(simpleReturn.a(), sendValue, "msg.value did not reach the payable call");
+    }
+
+    function test_rust_cli_dynamic_value_call() public {
+        string memory mathAddr = vm.toString(address(math));
+        string memory srAddr = vm.toString(address(simpleReturn));
+
+        string memory calls = string.concat(
+            "[",
+            _call("out/Helpers.sol/Math.json", mathAddr, "add", '["300","400"]'),
+            ",",
+            _callV(
+                "out/Helpers.sol/SimpleReturn.json",
+                srAddr,
+                "setUintValue",
+                "[]",
+                '{"callIndex":0,"offset":0,"size":32}'
+            ),
+            "]"
+        );
+
+        string memory json = _runRust(calls);
+        vm.deal(address(this), 1000);
+        multicall.execute{value: 1000}(vm.parseJsonBytes(json, ".script"));
+
+        assertEq(simpleReturn.a(), 700, "dynamic msg.value did not reach the payable call");
+    }
+
+    function _runRust(string memory calls) internal returns (string memory) {
         string[] memory inputs = new string[](9);
         inputs[0] = "cargo";
         inputs[1] = "run";
@@ -81,20 +89,7 @@ contract RustLibrary is Test {
         inputs[6] = "multicall-scripter-cli";
         inputs[7] = "--";
         inputs[8] = calls;
-
-        string memory json = string(vm.ffi(inputs));
-        address[] memory targets = vm.parseJsonAddressArray(json, ".targets");
-        uint256[] memory offsets = vm.parseJsonUintArray(json, ".offsets");
-        bytes memory calldatas = vm.parseJsonBytes(json, ".calldatas");
-        uint256[] memory msgValues = vm.parseJsonUintArray(json, ".msgValues");
-
-        assertEq(msgValues.length, 1, "one indexed value expected");
-        assertEq(msgValues[0], sendValue, "value not carried by the Rust builder");
-
-        vm.deal(address(this), sendValue);
-        multicall.execute{value: sendValue}(targets, offsets, calldatas, msgValues);
-
-        assertEq(simpleReturn.a(), sendValue, "msg.value did not reach the payable call");
+        return string(vm.ffi(inputs));
     }
 
     function _callV(
@@ -102,7 +97,7 @@ contract RustLibrary is Test {
         string memory target,
         string memory fn,
         string memory args,
-        string memory value
+        string memory valueJson
     ) internal pure returns (string memory) {
         return string.concat(
             '{"abiPath":"',
@@ -113,9 +108,9 @@ contract RustLibrary is Test {
             fn,
             '","args":',
             args,
-            ',"value":"',
-            value,
-            '"}'
+            ',"value":',
+            valueJson,
+            "}"
         );
     }
 
@@ -124,16 +119,8 @@ contract RustLibrary is Test {
         pure
         returns (string memory)
     {
-        return string.concat(
-            '{"abiPath":"',
-            abiPath,
-            '","target":"',
-            target,
-            '","functionName":"',
-            fn,
-            '","args":',
-            args,
-            ',"value":"0"}'
-        );
+        return _callV(abiPath, target, fn, args, '"0"');
     }
+
+    receive() external payable {}
 }
