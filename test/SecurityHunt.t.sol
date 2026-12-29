@@ -52,7 +52,7 @@ contract SecurityHuntTest is Test, CallBuilder {
             script = bytes.concat(script, encodeRecord(address(echo), data, isStatic, hasVal, 0, splices));
         }
 
-        // Occasionally mutate a random byte (excluding target/value bytes that would trigger out-of-funds or non-echo calls)
+        // Occasionally mutate a random byte in the script.
         if ((seed & 3) == 0 && script.length > 0) {
             uint256 at = (seed >> 128) % script.length;
             script[at] ^= bytes1(uint8(seed >> 136));
@@ -61,15 +61,22 @@ contract SecurityHuntTest is Test, CallBuilder {
         (bool wOk, bytes memory wRet) = address(executor).call(abi.encodeCall(executor.execute, (script)));
         (bool rOk, bytes memory rRet) = address(reader).staticcall(abi.encodeCall(reader.execute, (script)));
 
-        // If a mutation corrupted a target address or spliced non-zero into a value slot, writer may
-        // revert with empty bytes (out-of-funds) or call a random address; skip only that case.
-        if (!wOk && wRet.length == 0 && rOk) return;
-        // If a mutation altered a splice into a later record's flags/argsLen changing the record count,
+        bool wIsExecutorErr = !wOk && wRet.length == 4
+            && (
+                bytes4(wRet) == MulticallScripter.InvalidScript.selector
+                    || bytes4(wRet) == MulticallScripter.InvalidMemoryTarget.selector
+                    || bytes4(wRet) == MulticallScripter.InsufficientReturnData.selector
+            );
+
+        // If a splice or byte mutation corrupted a target address or wrote non-zero into a FLAG_VALUE
+        // slot, writer may fail inside the subcall (e.g. OutOfFunds) while reader skips value/staticcalls.
+        if (!wOk && !wIsExecutorErr) return;
+        // If a splice or mutation altered a later record's flags/argsLen changing the record count,
         // reader enforces exact pre-scanned count `n` and reverts InvalidScript().
         if (wOk && !rOk && bytes4(rRet) == MulticallScripterReadOnly.InvalidScript.selector) return;
 
         assertEq(wOk, rOk, "writer/reader success mismatch");
-        if (!wOk && rRet.length > 0 && wRet.length > 0) {
+        if (!wOk) {
             // ReadOnly pre-scans all records before executing call 0, so a framing error in a later
             // record triggers InvalidScript() before an earlier call's splice error.
             if (bytes4(rRet) != MulticallScripterReadOnly.InvalidScript.selector) {

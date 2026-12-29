@@ -219,16 +219,16 @@ Uniswap V2 swap, `MulticallScripter` used **110,840 gas** vs **120,246 gas** for
 
 | Contract | Predicted CREATE2 address (current build) |
 |---|---|
-| `MulticallScripter` | `0x039eb5FAE17c74af717Cc91FFc47eDe5D47CFd6B` |
-| `MulticallScripterReadOnly` | `0x8396Ba14EBA7Fc4F2C9608786b51C67097c1CBE9` |
-| `SevenSevenZeroTwoCaller` | `0x68c9d53c0d8287ED52Fde02fe35D5283c7607a6a` |
+| `MulticallScripter` | `0x4785E614D3D702242feAEf7580A0236B90fb794e` |
+| `MulticallScripterReadOnly` | `0x9Aad5006d74af3be830B22476697ab72fD05E14e` |
+| `SevenSevenZeroTwoCaller` | `0x699593b017c8EDBB75FA0D4C3f6e5fb699A71EfB` |
 
 Runtime code hashes for the current build:
 
 ```text
-MulticallScripter: 0xd3b0010e303bbe805ece6e92fcd9bc00c7e9a60030102ae17b44335ea6b42bd6
-MulticallScripterReadOnly: 0x95b855f78548b34a2c1b0da5403212ad27551cb29f64738bb61c635281eb1ee7
-SevenSevenZeroTwoCaller: 0x87dc3f3d05e6378f97fc7506f14ca1f8db1d437821dd0a117e71a01bab3bfcea
+MulticallScripter: 0xa0b34059877b446c8741d72bdcce0def6f05e1d8c8c2b98b6bdfc513ee9a7e6e
+MulticallScripterReadOnly: 0x1f80210c8dbed96fa6e2a5296021ea9a3630dbc44b0d7b114818de1036af8e9e
+SevenSevenZeroTwoCaller: 0x82b81192d93eb8144042713798cb0bf452aa7e5f805f57a95d0bd3f828a1de3b
 ```
 
 ### Compiler review and remaining release work
